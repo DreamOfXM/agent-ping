@@ -1,6 +1,7 @@
 #include "scan.h"
 
 #include "jsonl.h"
+#include "google_desktop.h"
 #ifdef __APPLE__
 #include "platform/credits.h"
 #endif
@@ -2733,6 +2734,11 @@ int apply_qoder_live(Snapshot& snap, const std::map<std::string, QoderLive>& liv
 Snapshot scan_all(double now_epoch) {
     double now = now_epoch > 0 ? now_epoch : (double)time(nullptr);
     double since = window_start(now);
+    auto& entries = cache();
+    for (auto it = entries.begin(); it != entries.end();) {
+        if (it->second.mtime < now - kDaysBack * 86400) it = entries.erase(it);
+        else ++it;
+    }
     Snapshot snap;
     snap.scanned_at = now;
     snap.window_start = since;
@@ -2779,6 +2785,8 @@ Snapshot scan_all(double now_epoch) {
     snap.agents.push_back(scan_dsh("DeepSeek Harness", join(h, ".dsh/sessions"), now, since));
     }
 #endif
+    for (auto& agent : scan_google_desktop(h, now, since))
+        snap.agents.push_back(std::move(agent));
 
     for (const AgentSnap& a : snap.agents)
         for (const Session& s : a.sessions)
@@ -2822,10 +2830,22 @@ std::string snapshot_dump(const Snapshot& s) {
                      a.usage.input, a.usage.output, a.usage.cache_read, a.usage.cache_write,
                      a.usage.total(), top.c_str());
             out += buf;
-            if (a.quota.known) {
-                snprintf(buf, sizeof buf, " | 5h=%.1f%%(reset %.0f, %dmin) wk=%.1f%%(reset %.0f) plan=%s",
-                         a.quota.five.used * 100, a.quota.five.resets_at, a.quota.five.window_min,
-                         a.quota.week.used * 100, a.quota.week.resets_at, a.quota.plan.c_str());
+            for (const auto& window : {std::make_pair("5h", &a.quota.five), std::make_pair("wk", &a.quota.week)}) {
+                if (!window.second->known) continue;
+                snprintf(buf, sizeof buf, " | %s used=%.1f%%(reset %.0f, seen %.0f)",
+                         window.first, window.second->used * 100, window.second->resets_at, window.second->seen_at);
+                out += buf;
+            }
+            if (!a.quota.plan.empty()) out += " plan=" + a.quota.plan;
+            if (a.quota.blocked_models >= 0) {
+                snprintf(buf, sizeof buf, " | modes_at_limit=%d(seen %.0f) remaining=unknown",
+                         a.quota.blocked_models, a.quota.availability_seen_at);
+                out += buf;
+            }
+            for (const auto& model : a.quota.model_windows) {
+                if (!model.window.known) continue;
+                snprintf(buf, sizeof buf, " | model=%s remaining=%.2f%%(reset %.0f, seen %.0f)",
+                         model.model.c_str(), (1.0 - model.window.used) * 100, model.window.resets_at, model.window.seen_at);
                 out += buf;
             }
             if (a.quota.balance.known) {

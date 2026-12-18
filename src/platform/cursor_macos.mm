@@ -16,16 +16,17 @@ bool ap_global_cursor(double* x, double* y) {
 }
 
 bool ap_work_area(double* x, double* y, double* w, double* h) {
-    NSArray<NSScreen*>* screens = [NSScreen screens];
-    if (screens.count == 0) return false;
-    // GLFW 的主屏（坐标原点那块）就是数组第一块；visibleFrame 已去掉菜单栏与 Dock。
-    NSScreen* s = screens.firstObject;
-    const NSRect full = s.frame, vis = s.visibleFrame;
-    *x = vis.origin.x;
-    *y = full.size.height - (vis.origin.y + vis.size.height);   // Cocoa 底左 → GLFW 顶左
-    *w = vis.size.width;
-    *h = vis.size.height;
-    return *w > 1.0 && *h > 1.0;
+    @autoreleasepool {
+        NSArray<NSScreen*>* screens = [NSScreen screens];
+        if (screens.count == 0) return false;
+        NSScreen* s = screens.firstObject;
+        const NSRect full = s.frame, vis = s.visibleFrame;
+        *x = vis.origin.x;
+        *y = full.size.height - (vis.origin.y + vis.size.height);
+        *w = vis.size.width;
+        *h = vis.size.height;
+        return *w > 1.0 && *h > 1.0;
+    }
 }
 
 bool ap_mouse_down() {

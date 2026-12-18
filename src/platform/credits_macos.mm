@@ -55,43 +55,45 @@ void WalkTexts(AXUIElementRef el, NSMutableArray<NSString*>* texts, int* texts_l
 
 bool ap_ax_texts(const char* proc_name, const char* bundle_id, char* out, int outlen,
                  int max_texts) {
-    if (out && outlen > 0) out[0] = 0;
-    NSArray<NSRunningApplication*>* apps =
-        bundle_id ? [NSRunningApplication runningApplicationsWithBundleIdentifier:@(bundle_id)] : @[];
-    NSRunningApplication* app = apps.firstObject;
-    if (!app && proc_name) {
-        for (NSRunningApplication* ra in [[NSWorkspace sharedWorkspace] runningApplications])
-            if ([ra.localizedName isEqualToString:@(proc_name)]) { app = ra; break; }
+    @autoreleasepool {
+        if (out && outlen > 0) out[0] = 0;
+        NSArray<NSRunningApplication*>* apps =
+            bundle_id ? [NSRunningApplication runningApplicationsWithBundleIdentifier:@(bundle_id)] : @[];
+        NSRunningApplication* app = apps.firstObject;
+        if (!app && proc_name) {
+            for (NSRunningApplication* ra in [[NSWorkspace sharedWorkspace] runningApplications])
+                if ([ra.localizedName isEqualToString:@(proc_name)]) { app = ra; break; }
+        }
+        if (!app) return false;
+        AXUIElementRef ax = AXUIElementCreateApplication(app.processIdentifier);
+        if (!ax) return false;
+        AXUIElementSetAttributeValue(ax, (__bridge CFStringRef)@"AXManualAccessibility",
+                                     kCFBooleanTrue);
+        CFTypeRef wins = nullptr;
+        bool any = false;
+        if (AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute, (CFTypeRef*)&wins) == kAXErrorSuccess) {
+            NSMutableArray<NSString*>* texts = [NSMutableArray array];
+            int budget = max_texts > 0 && max_texts <= 512 ? max_texts : 512;
+            int nodes_left = kMaxNodes;
+            int windows = 0;
+            for (id w in (__bridge NSArray*)wins) {
+                if (windows >= 3 || budget <= 0 || nodes_left <= 0) break;
+                WalkTexts((__bridge AXUIElementRef)w, texts, &budget, &nodes_left, 0);
+                windows++;
+            }
+            NSMutableString* joined = [NSMutableString string];
+            for (NSString* s in texts) {
+                if (joined.length) [joined appendString:@"|"];
+                [joined appendString:s];
+            }
+            if (joined.length > 0 && out && outlen > (int)joined.length + 1) {
+                strncpy(out, joined.UTF8String, (size_t)outlen - 1);
+                out[outlen - 1] = 0;
+                any = true;
+            }
+            if (wins) CFRelease(wins);
+        }
+        CFRelease(ax);
+        return any;
     }
-    if (!app) return false;
-    AXUIElementRef ax = AXUIElementCreateApplication(app.processIdentifier);
-    if (!ax) return false;
-    AXUIElementSetAttributeValue(ax, (__bridge CFStringRef)@"AXManualAccessibility",
-                                 kCFBooleanTrue);
-    CFTypeRef wins = nullptr;
-    bool any = false;
-    if (AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute, (CFTypeRef*)&wins) == kAXErrorSuccess) {
-        NSMutableArray<NSString*>* texts = [NSMutableArray array];
-        int budget = max_texts > 0 && max_texts <= 512 ? max_texts : 512;
-        int nodes_left = kMaxNodes;
-        int windows = 0;
-        for (id w in (__bridge NSArray*)wins) {
-            if (windows >= 3 || budget <= 0 || nodes_left <= 0) break;
-            WalkTexts((__bridge AXUIElementRef)w, texts, &budget, &nodes_left, 0);
-            windows++;
-        }
-        NSMutableString* joined = [NSMutableString string];
-        for (NSString* s in texts) {
-            if (joined.length) [joined appendString:@"|"];
-            [joined appendString:s];
-        }
-        if (joined.length > 0 && out && outlen > (int)joined.length + 1) {
-            strncpy(out, joined.UTF8String, (size_t)outlen - 1);
-            out[outlen - 1] = 0;
-            any = true;
-        }
-        if (wins) CFRelease(wins);
-    }
-    CFRelease(ax);
-    return any;
 }

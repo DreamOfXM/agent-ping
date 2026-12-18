@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(agent_ping_cpp VERSION 0.1.23 LANGUAGES CXX)
+project(agent_ping_cpp VERSION 0.1.24 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -88,11 +88,34 @@ set(IMGUI_SRC
   ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
 )
 
+set(GOOGLE_DESKTOP_SRC src/google_desktop.cpp)
 if(APPLE)
+  list(APPEND GOOGLE_DESKTOP_SRC src/platform/google_desktop_macos.mm)
+  set_source_files_properties(src/platform/google_desktop_macos.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   find_library(COCOA_LIB Cocoa REQUIRED)
   find_library(IOKIT_LIB IOKit REQUIRED)
   find_library(OPENGL_LIB OpenGL REQUIRED)
   find_library(COREGRAPHICS_LIB CoreGraphics REQUIRED)
+  if(CMAKE_OSX_SYSROOT)
+    find_library(SYSTEM_CURL_LIB NAMES curl
+                 PATHS "${CMAKE_OSX_SYSROOT}/usr/lib" NO_DEFAULT_PATH REQUIRED)
+  else()
+    # Restricted paths still honor CMAKE_FIND_ROOT_PATH, never Homebrew search hints.
+    find_library(SYSTEM_CURL_LIB NAMES curl PATHS /usr/lib NO_DEFAULT_PATH)
+    if(NOT SYSTEM_CURL_LIB)
+      execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
+                      OUTPUT_VARIABLE _ap_system_sdk OUTPUT_STRIP_TRAILING_WHITESPACE
+                      RESULT_VARIABLE _ap_sdk_result)
+      if(NOT _ap_sdk_result EQUAL 0 OR NOT IS_DIRECTORY "${_ap_system_sdk}/usr/lib")
+        message(FATAL_ERROR "Cannot locate the macOS system SDK for libcurl")
+      endif()
+      find_library(SYSTEM_CURL_LIB NAMES curl
+                   PATHS "${_ap_system_sdk}/usr/lib" NO_DEFAULT_PATH REQUIRED)
+    endif()
+  endif()
+  if(SYSTEM_CURL_LIB MATCHES "^(/opt/homebrew|/usr/local)/")
+    message(FATAL_ERROR "Agent Ping requires macOS system libcurl, not Homebrew libcurl")
+  endif()
   set(STATUSBAR_SRC src/platform/statusbar_macos.mm)
   set_source_files_properties(${STATUSBAR_SRC} PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   set(OPEN_SRC src/platform/open_macos.mm)
@@ -122,7 +145,7 @@ if(APPLE)
   # （动态链时是 libglfw.3.dylib 的 LC_LOAD_DYLIB 替你带进来的，静态链没人管）。
   find_library(QUARTZCORE_LIB QuartzCore REQUIRED)
   set(PLATFORM_LIBS ${COCOA_LIB} ${IOKIT_LIB} ${OPENGL_LIB} ${COREGRAPHICS_LIB}
-                    ${USERNOTIFICATIONS_LIB} ${QUARTZCORE_LIB})
+                    ${USERNOTIFICATIONS_LIB} ${QUARTZCORE_LIB} ${SYSTEM_CURL_LIB})
 else()
   # Debian 12 (bookworm) aarch64 实测零 error 编过（2026-11-03 在容器里重编：cmake 3.25.1 + g++ 12）：
   #   apt-get install -y cmake ninja-build libglfw3-dev libfreetype6-dev libsqlite3-dev \
@@ -200,6 +223,7 @@ add_executable(pin_imgui_shell
   src/pin_imgui_shell.cpp
   src/jsonl.cpp
   src/scan.cpp
+  ${GOOGLE_DESKTOP_SRC}
   src/alert.cpp
   src/claims.cpp
   src/hook_install.cpp
@@ -243,6 +267,7 @@ add_executable(alert_probe
   src/alert.cpp
   src/jsonl.cpp
   src/scan.cpp
+  ${GOOGLE_DESKTOP_SRC}
   ${OPEN_SRC}
   ${NOTIFY_SRC}
   ${CREDITS_SRC}
@@ -260,6 +285,7 @@ add_executable(usage_probe
   src/usage_probe.cpp
   src/jsonl.cpp
   src/scan.cpp
+  ${GOOGLE_DESKTOP_SRC}
   ${OPEN_SRC}
   ${NOTIFY_SRC}
   ${CREDITS_SRC}
@@ -270,6 +296,14 @@ if(SQLITE3_LIB)
   target_compile_definitions(usage_probe PRIVATE AP_HAVE_SQLITE=1)
   target_link_libraries(usage_probe ${SQLITE3_LIB})
 endif()
+
+add_executable(google_desktop_probe
+  src/google_desktop_probe.cpp
+  src/jsonl.cpp
+  ${GOOGLE_DESKTOP_SRC}
+)
+target_include_directories(google_desktop_probe PRIVATE src)
+target_link_libraries(google_desktop_probe ${PLATFORM_LIBS} Threads::Threads)
 
 # 权益层的取证工具：只依赖 <ctime>/POSIX，不链 ImGui/GLFW/Cocoa ——
 # 「这一格本机到底有没有读数」必须能在没有窗口的环境里判，不然它就是不可验证的主张。

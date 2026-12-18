@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-// 会话状态采集层：读本机各 CLI 自己的日志/数据库，判「谁在跑、谁等你、今天花了多少」。
+// 会话状态采集层：读本机客户端的日志、数据库与本地服务。
 // 判据逐条对齐 Swift 侧 Sources/AgentPing/{Models,Collectors/*}.swift 里带实测注释的常量。
 namespace ap {
 
@@ -56,8 +56,7 @@ struct Balance {
     std::string source;         // 读的是哪个文件，对账用
 };
 
-/// 账户级额度：只放本机日志真给出的东西。重置卡是另一回事（资源，不是周期重置），
-/// 当前没有任何一路本地日志带它，所以这里不建字段，界面也不画那一块。
+/// 账户级额度：只保存客户端明确提供的读数，不从用量估算剩余额度。
 struct Quota {
     bool known = false;
     std::string plan;
@@ -65,6 +64,30 @@ struct Quota {
     double credits_balance = 0;
     bool credits_known = false;
     Balance balance;
+    struct ModelWindow {
+        std::string model;     // 端点报的原文 label（没有 label 才退到 modelId）
+        std::string family;    // groupedModels 给的基模型名；端点没给分组＝空
+        std::string tier;      // 这条配置在 groupedModels 里对应的推理档位名；不是档位＝空
+        std::string pool;      // 有公开文档依据的共享额度池；没有＝空（不拿读数相等当池证据）
+        QuotaWindow window;
+    };
+    std::vector<ModelWindow> model_windows;
+    /// 端点自己按「额度池 × 时间窗」汇总的读数（Antigravity RetrieveUserQuotaSummary）。
+    /// 逐条配置的 quotaInfo 只有 5 小时窗，周窗不在里面——只读它的话，周额度用尽的账号
+    /// 也会满屏显示「5 小时还剩 98.9%」（12-18 用户实拍就是这个形状）。这两窗一起摆才判得
+    /// 出「现在还能不能用」。group/window 为端点原文，不做翻译、不猜归组。
+    struct PoolWindow {
+        std::string group;      // 组名原文："Gemini Models" / "Claude and GPT models"
+        std::string bucket;     // bucketId 原文："gemini-weekly"
+        std::string window;     // 窗口原文："weekly" / "5h"
+        std::string label;      // displayName 原文："Weekly Limit Remaining"
+        std::string model_list; // 该组 description 原文，里面列了组内模型——归配置行只认它
+        QuotaWindow reading;
+    };
+    std::vector<PoolWindow> pool_windows;
+    int blocked_models = -1;   // -1 = 没有上限状态读数，不等于 0 个模式超限。
+    double availability_seen_at = 0;
+    bool read_failed = false;
 };
 
 struct Session {

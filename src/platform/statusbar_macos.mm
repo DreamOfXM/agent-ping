@@ -21,6 +21,7 @@
                         user:(void*)ud;
 - (void)setLabel:(NSString*)text;
 - (void)setTooltip:(NSString*)text;
+- (void)ensureVisible;
 - (int)capture:(NSString*)path;
 - (void)readback:(const char*)why;
 @end
@@ -102,8 +103,12 @@
     // 是两件事——只打传入串的话，标题没生效照样能报出一句本地化。
     NSString* m1 = _menu && _menu.numberOfItems > 0 ? [_menu itemAtIndex:0].title : @"";
     NSString* m2 = _menu && _menu.numberOfItems > 1 ? [_menu itemAtIndex:1].title : @"";
-    fprintf(stderr, "[状态项] %s：标题＝「%s」｜悬停＝「%s」｜菜单＝「%s」「%s」\n", why,
-            t.UTF8String, tip.UTF8String, m1.UTF8String, m2.UTF8String);
+    NSWindow* window = _item.button.window;
+    NSRect frame = window ? [window convertRectToScreen:[_item.button convertRect:_item.button.bounds toView:nil]] : NSZeroRect;
+    fprintf(stderr, "[状态项] %s：标题＝「%s」｜悬停＝「%s」｜菜单＝「%s」「%s」｜visible=%d window=%d frame=%.0f,%.0f %.0fx%.0f\n", why,
+            t.UTF8String, tip.UTF8String, m1.UTF8String, m2.UTF8String,
+            _item.isVisible, window.isVisible, frame.origin.x, frame.origin.y,
+            frame.size.width, frame.size.height);
     fflush(stderr);
 }
 
@@ -125,14 +130,60 @@
 
 - (void)clicked:(id)sender {
     NSEvent* e = NSApp.currentEvent;
-    BOOL right = (e.type == NSRightMouseDown) ||
-                 (e.type == NSLeftMouseDown && (e.modifierFlags & NSEventModifierFlagControl));
+    BOOL right = (e.type == NSEventTypeRightMouseUp) ||
+                 (e.type == NSEventTypeLeftMouseUp && (e.modifierFlags & NSEventModifierFlagControl));
     if (right) {
         NSPoint p = NSMakePoint(-10, _item.button.bounds.size.height);
         [_menu popUpMenuPositioningItem:nil atLocation:p inView:_item.button];
         return;
     }
     if (_onClick) _onClick(_ud);
+}
+
+- (void)ensureVisible {
+    if (!_item.isVisible) {
+        _item.visible = YES;
+        [self readback:"恢复隐藏状态项"];
+        return;
+    }
+    // 另一种「看不见」，也是 12-18 用户实拍那次的形状：item 自己说 visible=YES，按钮窗口却
+    // 停在所有屏幕之外。可见位不撒谎，就直接量窗口在不在某块屏上；不在就把 item 摘下来
+    // 再挂回去，逼系统重摆一次——不然只有重启才回来。
+    NSWindow* window = _item.button.window;
+    if (!window) return;
+    const NSRect f = [window convertRectToScreen:
+                        NSMakeRect(0, 0, window.frame.size.width, window.frame.size.height)];
+    // 还没摆过位置的那一瞬，窗口是个零高度的空壳（实测 27x0）。这不是「出屏」，这时候摘挂
+    // 只会把正常流程打断；等它拿到真实尺寸再判。
+    if (f.size.width < 1.0 || f.size.height < 1.0) return;
+    // 两个轴都要落在屏内：只看横向的话，y 掉进屏幕上方那条缝（实测 834,1080 挂在 1920x1080
+    // 之上）会被判成正常，而那正是用户看到「图标没了」时窗口真正待的地方。
+    for (NSScreen* s in [NSScreen screens])
+        if (NSIntersectionRect(s.frame, f).size.width > 1.0 &&
+            NSIntersectionRect(s.frame, f).size.height > 1.0) return;
+    // 但「不在屏上」有一种是系统故意的：菜单栏收起时（自动隐藏，或主屏正在放全屏 App），
+    // 状态项本来就被停在顶边之外，等指针靠过去才滑下来。这时候摘挂不是修复，是跟系统抢方向盘，
+    // 每 5 秒一次能把菜单栏抖出闪。判据用主屏那条菜单栏留白：frame 顶比 visibleFrame 顶高出
+    // 一截，说明菜单栏此刻是占位的，图标却不在任何屏上——那才是真丢了。
+    NSScreen* main = NSScreen.screens.firstObject;
+    if (!main || main.frame.size.height - main.visibleFrame.size.height < 8.0) return;
+    static CFAbsoluteTime reseat_at = 0;
+    const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - reseat_at < 5.0) return;
+    reseat_at = now;
+    // 出屏的那一帧必须在摘挂之前打：挂回去之后窗口先落回默认位（0,-12），读回来的是那个
+    // 过渡值，看着就像「重摆没生效」。真正要核对的是触发时的落点和当时的屏幕表。
+    NSMutableString* scr = [NSMutableString string];
+    for (NSScreen* s in [NSScreen screens])
+        [scr appendFormat:@"%.0f,%.0f+%.0fx%.0f ", s.frame.origin.x, s.frame.origin.y,
+                          s.frame.size.width, s.frame.size.height];
+    fprintf(stderr, "[状态项] 出屏：窗口在 %.0f,%.0f %.0fx%.0f｜屏幕 %ld 块：[%s]｜下一轮重摆\n",
+            f.origin.x, f.origin.y, f.size.width, f.size.height,
+            (long)[[NSScreen screens] count], scr.UTF8String);
+    fflush(stderr);
+    _item.visible = NO;
+    _item.visible = YES;
+    [self readback:"重摆后（过渡帧，落点看下一行巡检）"];
 }
 
 - (void)showHide:(id)sender { if (_onClick) _onClick(_ud); }
@@ -181,7 +232,23 @@ void sb_set_tooltip(const char* utf8) {
     }
 }
 
-void sb_pump(void) {}
+void sb_pump(void) {
+    if (!g_ctl) return;
+    static CFAbsoluteTime checked_at = 0;
+    const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - checked_at < 1.0) return;
+    checked_at = now;
+    @autoreleasepool {
+        [g_ctl ensureVisible];
+        // AGENTPING_SB_TRACE=1：每 5 秒把系统那一侧的可见位与窗口落点读回来一次。「图标
+        // 看不见」这种事只在跑够久之后才现形，只在文案变化时打印就永远看不到它。
+        static CFAbsoluteTime traced_at = 0;
+        if (getenv("AGENTPING_SB_TRACE") && now - traced_at >= 5.0) {
+            traced_at = now;
+            [g_ctl readback:"巡检"];
+        }
+    }
+}
 
 int sb_capture(const char* png_path) {
     if (!g_ctl || !png_path) return 1;

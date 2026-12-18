@@ -10,6 +10,7 @@
 #include "brand_icon.h"
 #include "agent_icons.h"
 #include "agent_icons31.h"
+#include "google_icons.h"
 #include "edge_marks.h"
 #include "edge_marks2.h"
 
@@ -342,6 +343,8 @@ static void BrandUpload() {
     g_agent31TexPi = RMakeTex(kAgent31N, kAgent31HexPi31);
     g_agent31TexCodex = RMakeTex(kAgent31N, kAgent31HexCodex31);
     g_agent31TexDeepSeek = RMakeTex(kAgent31N, kAgent31HexDeepSeek31);
+    g_agentTexGemini = RMakeTex(kGoogleIconN, kGoogleIconHexGemini);
+    g_agentTexAntigravity = RMakeTex(kGoogleIconN, kGoogleIconHexAntigravity);
 }
 static void BrandMark(ImDrawList* dl, float x, float y, float s) {
     const ImU64 tex = (s > 24.0f) ? g_brandTex68 : g_brandTex36;
@@ -412,7 +415,9 @@ static void RAgentTile(ImDrawList* dl, float x, float y, float s, float r, ImU32
                     : (agent == "qwenworkcn") ? g_agent31TexQwenWork
                     : (agent == "pi") ? g_agent31TexPi
                     : (agent == "codex") ? g_agent31TexCodex
-                    : (agent == "dsh") ? g_agent31TexDeepSeek : 0;
+                    : (agent == "dsh") ? g_agent31TexDeepSeek
+                    : (agent == "gemini") ? g_agentTexGemini
+                    : (agent == "antigravity") ? g_agentTexAntigravity : 0;
     if (tex) {
         dl->AddImageRounded((ImTextureID)tex, ImVec2(x, y), ImVec2(x + s, y + s),
                             ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, tintA), r);

@@ -70,6 +70,7 @@ brew uninstall agent-ping && brew untap DreamOfXM/agent-ping
 - **只在菜单栏。** 装完从启动台打开一次：它没有 Dock 图标，也没有能切回来的窗口，只在菜单栏右端、时钟旁边留一颗「椭圆里一颗星」。第一次启动会自己打开面板。
 - **总览屏**把等你授权、等你回答、出错结束的会话排成队列。双击一行，跳回那条会话。
 - **用量与额度屏**和**权益屏**看各家的余额、今日用量，以及各家自己记的领取状态。
+- **两个 Google 桌面 App。** 装了 Gemini 桌面 App 或 Antigravity，它们各占一路来源：在跑／在等进队列，额度进「用量与额度」屏。Antigravity 把同一份额度按它自己的模型目录归成一行（展开能逐条核对原始报数），Gemini 那一路只报上限状态、没有数值余额就写未知。
 - **右缘窄柱。** 面板收起后，屏幕右缘留一根 44pt 窄柱：谁在等、谁刚完成，不切窗口就知道。
 - **提醒**按会话去重，只发一次。横幅发不出去改用声音。「免打扰」只暂停发送。
 - **界面**内置中／英／德／意／日／韩六种语言，设置屏直接切换。
@@ -78,29 +79,36 @@ brew uninstall agent-ping && brew untap DreamOfXM/agent-ping
 
 *本文图片由程序自己用演示数据渲染；「样例数据」标签是产品自己的。*
 
-**数字哪来的？** 每个数字都读自各家工具自己写的本地日志，不走账单接口、不换算成金额，日志里没有的那一格就空着。逐屏导览和每个数字的完整定义在[产品页](https://dreamofxm.github.io/agent-ping/)。
+**数字哪来的？** 每个数字都读自各家工具在本机自己给出的读数——日志，或它自己开的本地端口——不走账单接口、不换算成金额，它没给的那一格就空着。逐屏导览和每个数字的完整定义在[产品页](https://dreamofxm.github.io/agent-ping/)。
 
 **想看到问题的原文和选项？** 光读日志不够，要接 hook：Claude Code 和 Qoder CLI 在面板的**接线**屏点一下按钮就接上了。hook 只把问题抄进本地收件箱，从不替你回答。
 
 ## 隐私
 
-[![03 · 六个来源，连它们扫出了什么都摊开：左边全部工具，右边今日完成（点图看原图）](docs/fig-03-sources-zh.png)](docs/fig-03-sources-zh.png)
+[![03 · 每个来源、连它们扫出了什么都摊开：左边全部工具，右边今日完成（点图看原图）](docs/fig-03-sources-zh.png)](docs/fig-03-sources-zh.png)
 
-没有服务端、没有账号、没有埋点。下面每一条都读你自己工具本来就有的文件，不上传任何东西，二进制里没有网络调用。
+没有服务端、没有账号、没有埋点。下面每一条都读你自己工具本来就有的东西，会话正文一律不外发。只有两路例外，都是「那个工具自己不把状态写盘」逼出来的：
+
+- **Antigravity** — 面板改向它自己在 `127.0.0.1` 上开的那个本地端口发请求：端口号与它自己写的本地令牌取自 `~/.gemini/antigravity/daemon/hub_*`，每次请求还核对「监听这个端口的进程仍是 hub 记下的那个 pid」，别的地址一律连不上。令牌只在内存里，不落盘、不外发。
+- **ZCode** — 它的 5 小时／周两窗只在 ZCode 自己的额度接口里。面板先从登录钥匙串取条目「ZCode Credential Encryption」的密钥，解开 `credentials.json` 里那把 api-key，再向 `https://open.bigmodel.cn/api/monitor/usage/quota/limit` 发一次只读 GET。那是元数据接口，不触发模型、不耗额度；发出去的只有那把 api-key（`Authorization` 头），请求里没有会话正文、文件路径或机器名，结果在本机缓存 120 秒。钥匙串读不到（比如在 SSH 会话里跑）就整格空着，卡面如实写未知。
+
+除这两条之外，二进制不连任何网络。
 
 - **Qoder CLI** — `~/.qoder/projects/**/*.jsonl`：会话、标题、工作目录、时间、token 与 Credits 用量、轮数
 - **Claude Code** — `~/.claude/projects/**/*.jsonl`：同上，不记 Credits
 - **Codex** — `~/.codex/sessions/**`：会话、工作目录、token 用量、结果、额度读数
-- **ZCode** — `~/.zcode/cli/db/db.sqlite`：会话、每条的最后一句、token 用量、子代理记录，还有没回完的那条「等你回答」（只读）
+- **ZCode** — `~/.zcode/cli/db/db.sqlite`：会话、每条的最后一句、token 用量、子代理记录，还有没回完的那条「等你回答」（只读）。它的 5 小时／周两窗不写进这个库，见上面第二条例外
 - **WorkBuddy** — `~/.workbuddy/workbuddy.db`、`~/.workbuddy/projects`：会话、token 用量
 - **OpenCode** — `~/.local/share/opencode/opencode.db`（认 `$XDG_DATA_HOME`）：标题、工作目录、更新时间、token 用量、工具状态（只读）
+- **Gemini 桌面 App** — `~/Library/Caches/com.google.GeminiMacOS/Logs`：它自己记的任务开始／计划／结束／触及上限，用来判「在跑」还是「在等」。只读这些事件行，不读聊天正文；这一路没有任何数值余额，界面就写未知
+- **Antigravity** — `~/.gemini/antigravity/daemon/hub_*` 加它自己的本地端口：任务的状态、工作目录、摘要与时间，还有端点自己报的每一格额度——逐条模型配置的 5 小时剩余比例与重置时刻，加上只有汇总接口才给的周窗。额度按「池 × 时间窗」一行一格，5 小时那行展开能逐条核对原始报数
 - **权益领取** — `~/.workbuddy/logs/main.log`、`~/Library/Application Support/com.qoder.app.stable/logs/*/main.log`、`~/.zcode/v2/logs/<日期>.log`：各家自己记的签到结果、可领状态、面值与作废时间
 - **账户余额** — `~/.codex/sessions/**`、`~/Library/Application Support/com.qoder.app.stable/logs/*/main.log`、`~/.zcode/v2/logs/<日期>.log`：各家记的「还剩多少／一共多少」，和写下时间
 - **Hook 收件箱** — `~/Library/Application Support/AgentPing/hooks/*.json`：等你回答的问题原文与选项。只有装过 hook 才有内容
 
 Linux 上 Agent Ping 自己的路径在 `$XDG_CONFIG_HOME` 和 `$XDG_DATA_HOME` 下，没设就用 `~/.config` 和 `~/.local/share`。
 
-它**不读** Keychain、环境变量里的密钥、auth token、shell 历史，也不读上面没列的内容。
+它**不读**浏览器 cookie、shell 历史、账号登录态，也不读上面没列的内容。挨着「凭据」二字的只有上面那两条例外：Antigravity 写在 `hub_*` 里的本地令牌只拿来给它自己的 `127.0.0.1` 端口做请求头，不写进任何文件；ZCode 那把 api-key 只用来给它自己的额度接口做鉴权，取密钥时会读登录钥匙串里「ZCode Credential Encryption」这一条（`security find-generic-password -s … -w`），不碰其他条目——macOS 第一次放行前会照例弹一次钥匙串授权，拒了就当读不到，两窗空着。
 
 它会写的只有：状态目录里的两个记录文件（提醒去重、设置、未读标记）；装 hook 时的 `hook.sh` 和两份 CLI 配置（改前先逐字节备份）；开着「登录时启动」时的登录项；Linux 通知失败时的一个临时日志。
 
@@ -116,7 +124,8 @@ Linux 上 Agent Ping 自己的路径在 `$XDG_CONFIG_HOME` 和 `$XDG_DATA_HOME` 
 - **权益卡只能事后确认。** 没领的那一期不在本机日志里，所以没有预告；读数只在各家写盘时才变。
 - **Linux 的提醒和出声还年轻。** 只在容器里验过，没上过真桌面和真硬件。缺依赖时退化成没有托盘图标的普通窗口。
 - **Linux 点横幅不跳会话。** 只能唤起 App，或打开会话的工作目录。
-- **只有九个来源，不是「所有 agent」。** Qoder CLI、Claude Code、Codex、ZCode、WorkBuddy、OpenCode、Pi、千问办公、DeepSeek Harness。ZCode / WorkBuddy / OpenCode 要带 SQLite3 的构建，DeepSeek Harness 要带 zstd 的构建。
+- **只有十一个来源，不是「所有 agent」。** Qoder CLI、Claude Code、Codex、ZCode、WorkBuddy、OpenCode、Pi、千问办公、DeepSeek Harness，加上 Gemini 桌面 App 与 Antigravity。ZCode / WorkBuddy / OpenCode 要带 SQLite3 的构建，DeepSeek Harness 要带 zstd 的构建，后两个只在 macOS 上采。
+- **Gemini 桌面 App 没有数值余额。** 它的本地日志只报「哪几个模式触了上限」，所以那一格写未知，不拿 token 用量推算成百分比。
 - **没有真背景模糊；深底菜单栏上托盘图标不太显眼。** 玻璃质感是手画的，改图标意味着重画已定稿的标识。
 - **搜索框键盘焦点未实测。** ⌘/Ctrl+F 和 Esc 已接上；打字没过滤效果的话，请报 issue。
 - **设置、接线、授权三屏还是旧版面。** 其余屏已重做，这三屏会跟上。

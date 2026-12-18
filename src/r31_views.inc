@@ -608,6 +608,8 @@ static std::string R31Agent(const std::string& id, int loc) {
     if (id == "zcode") return "ZCode";
     if (id == "workbuddy") return "WorkBuddy";
     if (id == "opencode") return "OpenCode";
+    if (id == "gemini") return "Gemini";
+    if (id == "antigravity") return "Antigravity";
     if (id == "pi") return "Pi";
     if (id == "qwenworkcn") return loc == 0 ? "千问办公" : "QwenWork";
     if (const Tool* t = R31ToolOf(id)) return t->name;
@@ -621,6 +623,8 @@ static std::string R31Short(const std::string& id) {
     if (id == "zcode") return "ZCode";
     if (id == "workbuddy") return "WorkBuddy";
     if (id == "opencode") return "OpenCode";
+    if (id == "gemini") return "Gemini";
+    if (id == "antigravity") return "Antigravity";
     if (const Tool* t = R31ToolOf(id)) return t->initial.empty() ? t->name : t->name;
     return id;
 }
@@ -630,7 +634,8 @@ static std::string R31Short(const std::string& id) {
 /// 那时返回空串，界面那一格不画（2026-10-30 用户：「我们在用的 qoder 其实是 IDE，
 /// 但展示的是 CLI，我并没有用 cli」；原来的写法是所有非 zcode/workbuddy 一律 CLI）。
 static std::string ClientTagOf(const std::string& id, bool app_indexed) {
-    if (id == "zcode" || id == "workbuddy" || id == "qwenworkcn") return "IDE";
+    if (id == "gemini") return "App";
+    if (id == "zcode" || id == "workbuddy" || id == "qwenworkcn" || id == "antigravity") return "IDE";
     if (id == "qoder") return app_indexed ? "IDE" : std::string();
     return "CLI";
 }
@@ -645,7 +650,7 @@ static void Brand31(ImDrawList* dl, float x, float y, float s, const std::string
     const bool textured = (id == "qoder" || id == "claude" || id == "zcode" ||
                            id == "workbuddy" || id == "opencode" ||
                            id == "qwenworkcn" || id == "pi" || id == "codex" ||
-                           id == "dsh");
+                           id == "dsh" || id == "gemini" || id == "antigravity");
     if (textured) {
         const Tool* t = R31ToolOf(id);
         const ImU32 hue = t ? t->hue : IM_COL32(160, 170, 185, 255);
@@ -838,7 +843,8 @@ static std::vector<const Tool*> R31PresentTools() {
 }
 static bool R31QuotaAny(const Tool& t) {
     return t.quota.known && (t.quota.five.known || t.quota.week.known ||
-                             t.quota.balance.known || t.quota.credits_known);
+                             t.quota.balance.known || t.quota.credits_known ||
+                             !t.quota.model_windows.empty() || t.quota.blocked_models >= 0);
 }
 /// 余额读数的统一视图：ZCode / Qoder 由采集层给 balance；Codex 的 credits.balance
 /// 只有余量没有分母，也是同一个渲染形状。三路不各写一套。
@@ -2596,21 +2602,153 @@ static float R31ToolUsageCard(ImDrawList* dl, float x, float y, float w, int loc
 static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool& t,
                            int loc, double now, int index, bool link) {
     const ap::Balance balance = R31BalanceOf(t);
-    struct Reading { std::string label, value, unit, note; int percent; bool stale; };
+    struct Reading {
+        std::string label, value, unit, note;
+        int percent = -1;
+        bool stale = false;
+        std::string key, basis;                              // 非空 key = 可展开核对
+        std::vector<std::pair<std::string, std::string>> detail;
+    };
     std::vector<Reading> readings;
-    auto window = [&](const ap::QuotaWindow& q, const char* label) {
+    auto window = [&](const ap::QuotaWindow& q, const std::string& label, bool precise = false) {
         if (!q.known) return;
-        const bool stale = R31QuotaStale(q, now);
+        const bool stale = t.quota.read_failed || R31QuotaStale(q, now);
         std::string note;
         if (stale) {
             note = T("r_stale", loc);
             if (q.seen_at > 0) note += " · " + R31LimitStamp(q.seen_at);
         } else if (q.resets_at > now) note = RFmt(T("r_after_reset", loc), Dur(q.resets_at - now, loc).c_str());
-        readings.push_back({T(label, loc), std::to_string(R31RemainPct(q)) + "%", "", note,
-                            R31RemainPct(q), stale});
+        char amount[32];
+        if (precise) snprintf(amount, sizeof amount, "%.1f%%", std::clamp(1.0 - q.used, 0.0, 1.0) * 100.0);
+        else snprintf(amount, sizeof amount, "%d%%", R31RemainPct(q));
+        readings.push_back({label, amount, "", note, R31RemainPct(q), stale});
     };
-    window(t.quota.five, "r_5h");
-    window(t.quota.week, "r_week");
+    // 池 × 窗（Antigravity 汇总接口）接管额度这一屏： five/week 两格是它汇总出来的最紧值，
+    // 再单独摆一遍就成了同一个数出现两次。
+    if (!t.quota.pool_windows.empty()) {
+        for (size_t pi = 0; pi < t.quota.pool_windows.size(); ++pi) {
+            const ap::Quota::PoolWindow& pw = t.quota.pool_windows[pi];
+            if (!pw.reading.known) continue;              // 没读数：没有数字可画，不编
+            Reading out;
+            // 窗口词沿用全app已有的两个说法（周余额／5 小时剩余）；端点哪天给出没见过的
+            // 窗名就照原样念，不拿猜测冒充翻译。
+            const std::string win = pw.window == "weekly" ? T("r_week", loc)
+                                    : pw.window == "5h" ? T("r_5h", loc) : pw.window;
+            out.label = (pw.group.empty() ? pw.bucket : pw.group) + " · " + win;
+            char amt[32];
+            snprintf(amt, sizeof amt, "%.1f%%", std::clamp(1.0 - pw.reading.used, 0.0, 1.0) * 100.0);
+            out.value = amt;
+            out.percent = R31RemainPct(pw.reading);
+            out.stale = t.quota.read_failed || R31QuotaStale(pw.reading, now);
+            if (out.stale) {
+                out.note = T("r_stale", loc);
+                if (pw.reading.seen_at > 0) out.note += " · " + R31LimitStamp(pw.reading.seen_at);
+            } else if (pw.reading.resets_at > now) {
+                out.note = RFmt(T("r_after_reset", loc), Dur(pw.reading.resets_at - now, loc).c_str());
+            }   // 没给 resetTime 的窗（实测第三方 5 小时窗就是这样）不编到期，只报余量
+            // 明细只在 5 小时行出现：逐条配置的 quotaInfo 没有周窗，pool_window_configs
+            // 对周窗直接返回空，挂在周行上就成了拿 5 小时的数冒充周额度。
+            const std::vector<size_t> members = ap::pool_window_configs(t.quota, pi);
+            if (members.size() > 1) {
+                out.key = t.id + ":quota:sum:" + pw.bucket;
+                out.basis = RFmt(T("r_pool_summary_basis", loc), (int)members.size());
+                for (size_t i : members) {
+                    const ap::Quota::ModelWindow& m = t.quota.model_windows[i];
+                    std::string v = T("r_pool_no_reading", loc);
+                    if (m.window.known) {
+                        snprintf(amt, sizeof amt, "%.1f%%",
+                                 std::clamp(1.0 - m.window.used, 0.0, 1.0) * 100.0);
+                        v = amt;
+                        if (m.window.resets_at > 0 &&
+                            (long long)m.window.resets_at != (long long)pw.reading.resets_at)
+                            v += " · " + R31LimitStamp(m.window.resets_at);
+                    }
+                    out.detail.push_back({m.model, v});
+                }
+            }
+            readings.push_back(std::move(out));
+        }
+    } else {
+    window(t.quota.five, T("r_5h", loc));
+    window(t.quota.week, T("r_week", loc));
+    // clientModelConfigs 是「基模型 × 推理档位」的目录，一份额度会逐条重复报同一个读数
+    //（12-18 用户实拍：19 条各显 98.9%，看着像 19 份独立余额）。归组见 quota_display_rows：
+    // 只合并显示、不合并数据，同组读数不一致就分行，展开可逐条核对，不取平均。
+    const std::vector<ap::QuotaRow> prows = ap::quota_display_rows(t.quota);
+    if (getenv("AGENTPING_USAGE_AUDIT")) {   // 归组对不对只能看这一趟真拿到的原始读数
+        std::string dump = "src=" + t.id;
+        for (const ap::QuotaRow& r : prows) {
+            dump += " [" + r.gid + " known=" + std::to_string(r.known) + " m=" +
+                    std::to_string(r.members.size()) + " g=" + std::to_string(r.group.size()) +
+                    " d=" + std::to_string(r.distinct) + " reset=" + std::to_string(r.resets);
+            for (size_t i : r.group)
+                dump += " " + std::to_string((long long)t.quota.model_windows[i].window.resets_at);
+            dump += "]";
+        }
+        static std::string seen;
+        if (dump != seen) { seen = dump; printf("[quota-rows] %s\n", dump.c_str()); fflush(stdout); }
+    }
+    for (const ap::QuotaRow& row : prows) {
+        if (!row.known) continue;                       // 整组没有读数：没有数字可画，不编
+        const ap::QuotaWindow& q = t.quota.model_windows[row.members.front()].window;
+        const bool pooled = !row.pool.empty();
+        const bool multi = row.group.size() > 1;
+        int missing = 0;
+        for (size_t i : row.group) if (!t.quota.model_windows[i].window.known) ++missing;
+        Reading out;
+        out.label = pooled ? (row.pool == "gemini" ? T("r_pool_gemini", loc) : row.pool)
+                      : !row.family.empty() ? row.family : row.model;
+        char amount[32];
+        snprintf(amount, sizeof amount, "%.1f%%", std::clamp(1.0 - q.used, 0.0, 1.0) * 100.0);
+        out.value = amount;
+        out.percent = R31RemainPct(q);
+        out.stale = t.quota.read_failed || R31QuotaStale(q, now);
+        std::vector<std::string> notes;
+        if (out.stale) {
+            std::string s = T("r_stale", loc);
+            if (q.seen_at > 0) s += " · " + R31LimitStamp(q.seen_at);
+            notes.push_back(s);
+        } else if (q.resets_at > now) {
+            notes.push_back(RFmt(T("r_after_reset", loc), Dur(q.resets_at - now, loc).c_str()));
+        }
+        if (multi) notes.push_back(RFmt(T(pooled ? "r_pool_covers" : "r_pool_tiers", loc), (int)row.group.size()));
+        if (row.distinct > 1) notes.push_back(T("r_pool_split", loc));
+        if (missing > 0) notes.push_back(RFmt(T("r_pool_missing", loc), missing));
+        for (const std::string& n : notes) { if (!out.note.empty()) out.note += " · "; out.note += n; }
+        if (multi) {
+            int ordinal = 0;
+            for (const ap::QuotaRow& r : prows) { if (&r == &row) break; if (r.gid == row.gid) ++ordinal; }
+            out.key = t.id + ":quota:" + row.gid + ":" + std::to_string(ordinal);
+            if (pooled) out.basis = row.pool == "gemini" ? T("r_pool_gemini_basis", loc) : "";
+            else if (!row.family.empty()) out.basis = T("r_pool_tier_basis", loc);
+            for (size_t i : row.group) {
+                const ap::Quota::ModelWindow& m = t.quota.model_windows[i];
+                std::string v = T("r_pool_no_reading", loc);
+                if (m.window.known) {
+                    snprintf(amount, sizeof amount, "%.1f%%",
+                             std::clamp(1.0 - m.window.used, 0.0, 1.0) * 100.0);
+                    v = amount;
+                    if (m.window.resets_at > 0 && (long long)m.window.resets_at != row.resets)
+                        v += " · " + R31LimitStamp(m.window.resets_at);
+                }
+                out.detail.push_back({m.model, v});
+            }
+        }
+        readings.push_back(std::move(out));
+    }
+    }
+    if (t.quota.blocked_models >= 0) {
+        const bool stale = t.quota.read_failed || t.quota.availability_seen_at <= 0 ||
+                           now - t.quota.availability_seen_at > 600.0;
+        std::string value = t.quota.blocked_models == 0 ? T("r_limit_not_reached", loc) :
+                            RFmt(T("r_modes_limited", loc), t.quota.blocked_models);
+        std::string note = T("r_limit_only", loc);
+        if (stale) {
+            note += " · " + std::string(T("r_stale", loc));
+            if (t.quota.availability_seen_at > 0) note += " · " + R31LimitStamp(t.quota.availability_seen_at);
+        }
+        readings.push_back({T("r_quota_status", loc), value, "", note, -1, stale});
+    }
     if (balance.known) {
         const bool stale = R31BalanceStale(balance, now);
         std::string note;
@@ -2653,9 +2791,17 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
         }
         return y + height;
     }
+    auto quota_open = [](const Reading& r) { return !r.key.empty() && g_r31_mexp.count(r.key) > 0; };
+    auto quota_extra = [&](const Reading& r) {
+        if (!quota_open(r)) return 0.0f;
+        float extra = 9.0f + 22.0f * (float)r.detail.size();
+        if (!r.basis.empty()) extra += 6.0f + 17.0f * R31Wrap(r.basis, w - 32.0f, loc, T_S11, 0).size();
+        return extra;
+    };
     float height = 49.0f;
     for (const auto& r : readings)
-        height += 73.0f + (r.note.empty() ? 0.0f : 5.0f + 17.0f * R31Wrap(r.note, w - 32.0f, loc, T_S11, 0).size());
+        height += 73.0f + (r.note.empty() ? 0.0f : 5.0f + 17.0f * R31Wrap(r.note, w - 32.0f, loc, T_S11, 0).size())
+                + quota_extra(r);
     R31UsageSurface(dl, x, y, w, height, t.hue);
     Brand31(dl, x + 16.0f, y + 14.0f, 22.0f, t.id, loc);
     const float nameEnd = R31Mid(dl, x + 48.0f, y + 25.0f, R31Agent(t.id, loc), loc, k31Fg, T_S13B);
@@ -2670,11 +2816,17 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
         g_hits.back().key = t.id;
     }
     float cy = y + 45.0f;
+    int qi = 0;
     for (const auto& r : readings) {
-        R31Mid(dl, x + 16.0f, cy + 10.0f, r.label, loc, k31Sec, T_S11);
+        const float row_top = cy;
+        const bool open = quota_open(r);
+        R31Mid(dl, x + 16.0f, cy + 10.0f,
+               ClipToWidth(r.label, w - 32.0f - (r.unit.empty() ? 0.0f : TextWidth(r.unit, loc, T_S11) + 12.0f)
+                               - (r.key.empty() ? 0.0f : 20.0f), loc, T_S11),
+               loc, k31Sec, T_S11);
         if (!r.unit.empty()) DrawTextRight(dl, x + w - 16.0f, TextMid(cy + 10.0f, T_S11, loc),
                                          r.unit, loc, k31Sec, T_S11);
-        const ImU32 color = r.percent == 0 ? k31Red : k31Fg;
+        const ImU32 color = r.stale ? k31Muted : r.percent == 0 ? k31Red : k31Fg;
         R31Mid(dl, x + 16.0f, cy + 36.0f, r.value, loc, color, T_N23);
         if (r.percent >= 0) {
             dl->AddRectFilled(ImVec2(x + 16.0f, cy + 58.0f), ImVec2(x + w - 16.0f, cy + 63.0f),
@@ -2689,6 +2841,28 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
             cy = R31DrawWrap(dl, r.note, x + 16.0f, cy - 4.5f, w - 32.0f, loc, T_S11,
                              17.0f, r.stale ? k31Amber : k31Sec) + 9.5f;
         }
+        if (!r.key.empty()) {
+            I31(dl, open ? I31_DOWN : I31_RIGHT, x + w - 28.0f, row_top + 4.0f, 12.0f, k31Sec);
+            AddHit(g_hits, x + 16.0f, row_top, x + w - 16.0f, row_top + 66.0f, HIT_MEXP,
+                   2900 + index, qi, loc, r.label, open);
+            g_hits.back().key = r.key;
+        }
+        if (open) {
+            float dy = cy;
+            if (!r.basis.empty())
+                dy = R31DrawWrap(dl, r.basis, x + 16.0f, dy, w - 32.0f, loc, T_S11,
+                                 17.0f, k31Muted) + 6.0f;
+            dl->AddLine(ImVec2(x + 16.0f, dy), ImVec2(x + w - 16.0f, dy), k31Line, 1.0f);
+            dy += 9.0f;
+            for (const auto& d : r.detail) {
+                R31Mid(dl, x + 16.0f, dy,
+                       ClipToWidth(d.first, w - 96.0f, loc, T_S11), loc, k31Sec, T_S11);
+                DrawTextRight(dl, x + w - 16.0f, TextMid(dy, T_S11, loc), d.second, loc, k31Fg, T_S11);
+                dy += 22.0f;
+            }
+            cy = dy;
+        }
+        ++qi;
     }
     return y + height;
 }

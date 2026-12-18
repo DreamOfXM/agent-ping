@@ -769,7 +769,9 @@ static std::string RMonitoredIds(int loc) {
 }
 
 static float g_langMenuX = 0, g_langMenuY = 0, g_langMenuW = 0;   // 语言下拉锚点（行绘制时记下）
-static const char* kLangNames[6] = {"中文", "English", "日本語", "Deutsch", "Italiano", "한국어"};
+// 顺序必须与 T() 那六列一致（zh en de it ja ko）：下拉每行拿的就是这个下标当 opt，
+// 顺序错了就是「点 Deutsch 切到意大利语」——12-18 德语实拍里选择框显示「日本語」即此。
+static const char* kLangNames[6] = {"中文", "English", "Deutsch", "Italiano", "日本語", "한국어"};
 
 static float RSettings(ImDrawList* dl, float L, float R, float y, int loc) {
     const float lx = L + 2.0f, rx = R - 2.0f;      // .setg 的 .slabel/.srow 都是 padding 端点 +2
@@ -852,7 +854,7 @@ static float RSettings(ImDrawList* dl, float L, float R, float y, int loc) {
 
     // 退出：整行可点，右缘红字「退出 ›」。设置屏就是兜底出口，不必去菜单栏找。
     y += 8.0f;
-    row(RI_LAUNCH, "set_quit", "退出 Agent Ping · 停止本机提醒", SC_QUIT, false, false,
+    row(RI_LAUNCH, "set_quit", T("set_quit_sub", loc), SC_QUIT, false, false,
         Zid(loc, SC_QUIT, HIT_SET, 0), T("set_quit", loc));
 
     // .about{margin:14px 14px 0;padding:11px 12px}
@@ -861,11 +863,17 @@ static float RSettings(ImDrawList* dl, float L, float R, float y, int loc) {
     const float aline = kTierPx[T_S105] * 1.6f;
     const struct { const char* k; const char* sub; } kAbout[3] = {
         {"set_data", "set_data_sub"}, {"set_license", "set_license_sub"}, {"set_proto", "set_proto_sub"}};
-    // 先量：三条都可能折两行（德/意更长），高度按真行数算。
+    // 先量：三条都可能折几行（德/意更长），高度按真行数算。
+    // 标签列宽也先量：写死 34pt 时英文 "Snapshot" 会压在正文首字上（12-18 实拍设置页）。
+    float labW = 34.0f;
+    for (const auto& a : kAbout) labW = std::max(labW, TextWidth(T(a.k, loc), loc, T_BTN));
+    const float bodyX = ax0 + 12.0f + labW + 8.0f;
     float bodyH = 0.0f;
     std::vector<std::vector<std::string>> wrapped;
     for (const auto& a : kAbout) {
-        auto ls = WrapLines(T(a.sub, loc), ax1 - 12.0f - (ax0 + 12.0f + 34.0f + 8.0f), loc, T_S105, 3);
+        // 上限 5 行：「数据」那行要写清哪一路会出本机，截在省略号上等于没披露
+        //（德/意那两版实测比中文长一半）。
+        auto ls = WrapLines(T(a.sub, loc), ax1 - 12.0f - bodyX, loc, T_S105, 5);
         bodyH += aline * (float)ls.size() + (wrapped.empty() ? 0.0f : 6.0f);
         wrapped.push_back(ls);
     }
@@ -877,7 +885,7 @@ static float RSettings(ImDrawList* dl, float L, float R, float y, int loc) {
         if (i) ay += 6.0f;
         DrawTextRun(dl, ax0 + 12.0f, ay, T(kAbout[i].k, loc), loc, kT2, T_BTN);
         for (const auto& ln : wrapped[i]) {
-            DrawTextRun(dl, ax0 + 12.0f + 34.0f + 8.0f, ay, ln, loc, kT4, T_S105);
+            DrawTextRun(dl, bodyX, ay, ln, loc, kT4, T_S105);
             ay += aline;
         }
     }

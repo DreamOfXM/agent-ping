@@ -28,6 +28,7 @@
 #include "alert.h"
 #include "claims.h"
 #include "scan.h"
+#include "google_desktop.h"   // 额度归组：一份额度重复报数时该显示几行
 #include "hook_install.h"
 
 #include <atomic>
@@ -42,6 +43,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -454,12 +456,12 @@ static const Key kStr[] = {
     {"set_lang_sub",   {"六语", "Six languages", "Sechs Sprachen", "Sei lingue",
                         "6 言語", "6개 언어"}},
     {"set_data",       {"数据", "Data", "Daten", "Dati", "データ", "데이터"}},
-    {"set_data_sub",   {"只读本机六个 agent 的日志与 hook 收件箱；二进制内无网络调用。",
-                        "Reads local logs of six agents and the hook inbox; the binary makes no network calls.",
-                        "Liest lokale Logs von sechs Agents und das Hook-Postfach; keine Netzwerkaufrufe.",
-                        "Legge i log locali di sei agent e la casella hook; nessuna chiamata di rete.",
-                        "本機 6 agent のログと hook 受信箱のみ読みます。ネットワーク呼び出しはありません。",
-                        "로컬 6개 agent 로그와 훅 수신함만 읽습니다. 네트워크 호출은 없습니다."}},
+    {"set_data_sub",   {"读本机工具自己写的日志与 hook 收件箱；Gemini／Antigravity 只走 127.0.0.1。ZCode 的额度是拿你已存的 key 向 open.bigmodel.cn 发一次只读请求。会话正文不出本机。",
+                        "Reads the logs your own tools write plus the hook inbox; Gemini/Antigravity only over the 127.0.0.1 port. ZCode's quota is one read-only request to open.bigmodel.cn with your stored key. Session text stays local.",
+                        "Liest die Logs Ihrer Werkzeuge und das Hook-Postfach; Gemini/Antigravity nur über 127.0.0.1. ZCodes Kontingent: eine Lese-Anfrage an open.bigmodel.cn mit Ihrem gespeicherten Schlüssel. Sitzungstexte bleiben lokal.",
+                        "Legge i log dei tuoi strumenti e la casella hook; Gemini/Antigravity solo su 127.0.0.1. Il quota ZCode è una richiesta di lettura a open.bigmodel.cn con la chiave già salvata. I testi restano sul Mac.",
+                        "各ツールが書くログと hook 受信箱、Gemini／Antigravity は 127.0.0.1 のポートのみ。ZCode の枠だけ、すでに保存済みの鍵で open.bigmodel.cn へ読み取り専用リクエストを 1 回出します。会話の本文は外に出ません。",
+                        "도구가 남긴 로그와 훅 수신함, Gemini/Antigravity는 127.0.0.1 포트만 읽습니다. ZCode 한도만 이미 저장된 키로 open.bigmodel.cn에 읽기 전용 요청을 한 번 보냅니다. 대화 본문은 기기를 벗어나지 않습니다."}},
     {"set_license",    {"许可", "License", "Lizenz", "Licenza", "ライセンス", "라이선스"}},
     {"set_license_sub",{"Apache-2.0 · 字体 SIL OFL · Dear ImGui MIT",
                         "Apache-2.0 · fonts SIL OFL · Dear ImGui MIT",
@@ -940,6 +942,52 @@ static const Key kStr[] = {
                         "更新に失敗しました。前回の読み値は現在の残量とは限りません。",
                         "업데이트 실패. 마지막 판독값이 현재 잔량과 다를 수 있습니다."}},
     {"r_stale",        {"待更新", "Stale", "Veraltet", "Da aggiornare", "未更新", "이전 값"}},
+    {"r_quota_status", {"额度状态", "Quota status", "Kontingentstatus", "Stato quota", "上限の状態", "한도 상태"}},
+    {"r_limit_not_reached", {"未触及上限", "No limit reached", "Kein Limit erreicht", "Limite non raggiunto", "上限未到達", "한도 미도달"}},
+    {"r_modes_limited", {"%d 个模式触及上限", "%d modes at limit", "%d Modi am Limit", "%d modalità al limite", "%d モードが上限到達", "%d개 모드 한도 도달"}},
+    {"r_limit_only", {"日志仅提供上限状态，具体余量未知。", "The log reports limits only; remaining quota is unknown.",
+                      "Das Log meldet nur Limits; das Restkontingent ist unbekannt.", "Il log indica solo i limiti; la quota residua è sconosciuta.",
+                      "ログは上限の状態のみ提供します。具体的な残量は不明です。", "로그는 한도 상태만 제공합니다. 구체적인 잔량은 알 수 없습니다."}},
+    {"r_pool_gemini", {"Gemini 共享额度", "Shared Gemini quota", "Geteiltes Gemini-Kontingent",
+                       "Quota Gemini condivisa", "Gemini 共有額度", "Gemini 공유 한도"}},
+    {"r_pool_covers", {"%d 个模型档位共用这份额度", "%d model configs share this quota",
+                       "%d Modellkonfigurationen teilen dieses Kontingent",
+                       "%d configurazioni modello condividono questa quota",
+                       "%d 件のモデル設定がこの額度を共有", "모델 구성 %d개가 이 한도를 공유"}},
+    {"r_pool_tiers", {"%d 个推理档位读数一致", "%d thinking tiers report the same reading",
+                      "%d Denkstufen melden denselben Stand",
+                      "%d livelli di ragionamento riportano la stessa lettura",
+                      "思考レベル %d 档の読み値が一致", "추론 단계 %d개의 판독값이 동일"}},
+    {"r_pool_split", {"同组读数不一致，按读数分行", "Readings differ in this group; listed per reading",
+                      "Abweichende Stände in dieser Gruppe; nach Stand getrennt",
+                      "Lettura discordante nel gruppo: righe separate",
+                      "同一組の読み値が不一致、読み値ごとに分割", "같은 조의 판독값이 달라 판독별로 나뉨"}},
+    {"r_pool_missing", {"另 %d 条无读数", "%d more without a reading", "%d weitere ohne Stand",
+                        "altre %d senza lettura", "読み値なしが他に %d 件", "판독값 없는 항목 %d개"}},
+    {"r_pool_no_reading", {"无读数", "No reading", "Kein Stand", "Nessuna lettura",
+                           "読み値なし", "판독값 없음"}},
+    {"r_pool_gemini_basis",
+                       {"合并依据：官方说明付费档的第一方 Gemini 模型共用同一份 Gemini 额度。",
+                        "Merged because the docs state paid-tier first-party Gemini models share one Gemini quota.",
+                        "Zusammengefasst, weil laut Doku die Gemini-eigenen Modelle der Bezahltstufe ein Kontingent teilen.",
+                        "Unite perché la documentazione indica che i modelli Gemini first-party a pagamento condividono una quota.",
+                        "統合根拠：公式ドキュメント上、有料プランのファーストパーティ Gemini モデルは同一の Gemini 額度を共有します。",
+                        "통합 근거: 공식 문서상 유료 등급의 자체 Gemini 모델은 하나의 Gemini 한도를 공유합니다."}},
+    {"r_pool_tier_basis",
+                       {"按端点自己的模型目录合并同一基模型的推理档位；端点未给独立额度池标识。",
+                        "Thinking tiers of one base model are merged per the endpoint's own catalog; no separate pool id is given.",
+                        "Denkstufen desselben Basismodells gemäß Katalog des Endpunkts zusammengefasst; keine eigene Pool-Kennung.",
+                        "I livelli di ragionamento dello stesso modello base sono uniti dal catalogo dell'endpoint; nessun ID pool separato.",
+                        "エンドポイントのモデル目録に従い同一ベースモデルの思考レベルを統合。独立したプール識別子はなし。",
+                        "엔드포인트 모델 카탈로그에 따라 동일 기반 모델의 추론 단계를 통합했습니다. 별도 풀 식별자 없음."}},
+    // 池行的展开说明：数字来自哪个接口、明细是什么口径，都得写出来让人核对。
+    {"r_pool_summary_basis",
+                       {"额度池与时间窗照抄 Antigravity 自己的汇总接口（含周窗）。展开是它逐条模型配置报的读数，共 %d 条，只对应 5 小时窗。",
+                        "Pool and window are copied from Antigravity's own summary endpoint, weekly window included. Expanded below are its per-model-config readings — %d of them, which cover the 5-hour window only.",
+                        "Pool und Fenster stammen unverändert aus Antigravitys eigenem Summary-Endpunkt, inklusive Wochenfenster. Aufgeklappt die Einzelablesungen der Modellkonfigurationen – %d Stück, die nur das 5-Stunden-Fenster betreffen.",
+                        "Pool e finestra sono ripresi dall'endpoint di riepilogo di Antigravity, finestra settimanale inclusa. Qui sotto le letture per configurazione modello: %d, riferite solo alla finestra di 5 ore.",
+                        "プールと時間枠は Antigravity 自身のサマリーエンドポイントの原文（ウィークリー枠を含む）。展開先はモデル設定ごとの読み値 %d 件で、5 時間枠にのみ対応します。",
+                        "풀과 시간 창은 Antigravity 자체 요약 엔드포인트 원문입니다(주간 창 포함). 펼쳐 보면 모델별 설정 판독값 %d개이고, 5시간 창에만 해당합니다."}},
     {"r_remaining",    {"剩余额度", "Remaining balance", "Restguthaben", "Saldo residuo",
                         "残り枠", "남은 한도"}},
     {"r_ends_at",      {"%s 到期", "ends %s", "endet %s", "scade %s", "%s で終了", "%s 만료"}},
@@ -1401,6 +1449,12 @@ static const Key kStr[] = {
                         "%s。一覧とグラフは期間・単位に追従。",
                         "%s. 목록과 차트는 구간·단위를 따릅니다."}},
     {"set_quit",       {"退出", "Quit", "Beenden", "Esci", "終了", "종료"}},
+    {"set_quit_sub",   {"退出 Agent Ping · 停止本机提醒",
+                        "Quit Agent Ping · stops local alerts",
+                        "Agent Ping beenden · keine Hinweise mehr",
+                        "Esci da Agent Ping · nessun avviso locale",
+                        "Agent Ping を終了 · 本機の通知を停止",
+                        "Agent Ping 종료 · 로컬 알림 중지"}},
     // 右缘手柄的预览卡：表头右端那句排序口径复用 r_longest_first（同一句话不存两份），
     // 这里只补脚注的新鲜度与入口、行悬停时顶掉年龄的动作。
     // 卡宽只有 300，六语都压到一行以内（德语最长，实测 21 字符仍塞得下）。
@@ -1782,6 +1836,8 @@ static ImU32 HueFor(const std::string& name) {
     if (name == "WorkBuddy")  return IM_COL32(222, 116, 137, 255);  // oklch(.68 .14 17)
     if (name == "Pi")         return IM_COL32(186, 150, 232, 255);  // 紫：与现有五路错开
     if (name == "QwenWork")   return IM_COL32(120, 180, 240, 255);  // 蓝：千问办公
+    if (name == "Gemini")     return IM_COL32(141, 168, 244, 255);
+    if (name == "Antigravity") return IM_COL32(132, 207, 179, 255);
     return kMutedFg;
 }
 
@@ -2315,6 +2371,7 @@ static ImU64 g_agent31TexZCode = 0, g_agent31TexWorkBuddy = 0, g_agent31TexOpenC
 static ImU64 g_agent31TexQwenWork = 0, g_agent31TexPi = 0, g_agent31TexCodex = 0;
 /// DeepSeek Harness 的瓷贴（品牌蓝底＋白鲸），与上面几路同一格式。
 static ImU64 g_agent31TexDeepSeek = 0;
+static ImU64 g_agentTexGemini = 0, g_agentTexAntigravity = 0;
 /// 右缘窄柱那几枚剪影（edge_marks.h，白底＋形状覆盖度当 alpha）：稿子的
 /// `.cv-a .g i{background-color:…;mask:url(...)}` 只有贴纹理才认，画的时候乘墨色。
 static ImU64 g_markTexQoder = 0, g_markTexWorkBuddy = 0, g_markTexZCode = 0, g_markTexClaude = 0, g_markTexQwenWork = 0, g_markTexCodex = 0;
@@ -5110,6 +5167,8 @@ static float drawSetup(ImDrawList* dl, float L, float R, float maxBot, int loc, 
         {"zcode", "~/.zcode/cli/db/db.sqlite"},
         {"workbuddy", "~/.workbuddy/workbuddy.db"},
         {"opencode", "~/.local/share/opencode/opencode.db"},
+        {"gemini", "~/Library/Caches/com.google.GeminiMacOS/Logs"},
+        {"antigravity", "~/.gemini/antigravity/daemon"},
     };
     int avail = 0;
     for (const auto& d : kDetect) {
@@ -5941,7 +6000,7 @@ static void RebuildPanel(const ap::Snapshot& s) {
         tl.quota = ag.quota;
         // 形态签按这一路今天真摆出来的会话给：Qoder 只要有一条被 App 的会话库索引到就写
         // IDE，一条都没有就留空（留空＝不知道，不等于「它是 CLI」）。屏上那颗小签只念这一件事。
-        tl.client = ClientTagOf(ag.id, app_seen);
+        tl.client = (ag.id == "gemini" || ag.id == "antigravity") ? ag.client : ClientTagOf(ag.id, app_seen);
         pd.tools.push_back(std::move(tl));
     }
     pd.hook_live = s.hook_live;
@@ -6062,6 +6121,8 @@ static const char* AgentBundle(const std::string& agent_id) {
     if (agent_id == "workbuddy") return "com.tencent.workbuddy.mac";
     if (agent_id == "qoder") return "com.qoder.app";
     if (agent_id == "zcode") return "dev.zcode.app";
+    if (agent_id == "gemini") return "com.google.GeminiMacOS";
+    if (agent_id == "antigravity") return "com.google.antigravity";
     return nullptr;   // Codex/Claude/OpenCode 本机只有 CLI，没有可被「正在看」的窗口
 }
 
@@ -8379,7 +8440,14 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    ImGui::CreateContext();
+    std::vector<unsigned char> font_data[FACE_N];
+    bool glfw_backend_initialized = false, opengl_backend_initialized = false;
+    const auto destroy_context = [&](ImGuiContext* ctx) {
+        if (opengl_backend_initialized) ImGui_ImplOpenGL3_Shutdown();
+        if (glfw_backend_initialized) ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext(ctx);
+    };
+    std::unique_ptr<ImGuiContext, decltype(destroy_context)> context(ImGui::CreateContext(), destroy_context);
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     // 全部坐标都是手算的绝对位置，ImGui 自己的边距/圆角/底色必须清零，
@@ -8410,26 +8478,43 @@ int main(int argc, char** argv) {
     // （imgui_draw.cpp:3127 明确断言 LoaderInit 必须为空）。默认的 stb 没有给轮廓
     // 加粗的能力，粗档只能靠画两遍错开一格，收尾处会留下双线/灰边。
     io.Fonts->SetFontLoader(ImGuiFreeType::GetFontLoader());
+    for (int f = 0; f < FACE_N; f++) {
+        snprintf(path, sizeof path, "%s/%s", dir, kFace[f]);
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        const std::streamsize size = input.tellg();
+        if (size <= 0 || size > 0x7fffffff) {
+            fprintf(stderr, "字体读取失败 %s\n", path);
+            return 2;
+        }
+        font_data[f].resize((size_t)size);
+        input.seekg(0);
+        if (!input.read((char*)font_data[f].data(), size)) {
+            fprintf(stderr, "字体读取失败 %s\n", path);
+            return 2;
+        }
+    }
     int baked = 0;
     for (int t = 0; t < TIER_N; t++) {
         for (int f = 0; f < FACE_N; f++) {
             if (!FaceUsed(t, f)) continue;
             snprintf(path, sizeof path, "%s/%s", dir, kFace[f]);
             ImFontConfig fc; fc.SizePixels = Bake(t, f);
+            fc.FontDataOwnedByAtlas = false;
             // Bundled Noto named instances 4/5/6 are 400/500/600; CJK defaults to 100.
             fc.FontNo = f <= KR ? (4 << 16) : 0;
             // LightHinting＝ClearType 式纵向吸附：只竖向对齐像素格，横向保形。
             // 面板里大量文字画在分数 Y 上（TextMid 的居中算式），完全无吸附会让
             // 横向笔画落在两行像素之间——灰底小字发虚一半是它。
             fc.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
-            g_font[t][f] = io.Fonts->AddFontFromFileTTF(path, Bake(t, f), &fc, ranges.Data);
+            g_font[t][f] = io.Fonts->AddFontFromMemoryTTF(font_data[f].data(), (int)font_data[f].size(), Bake(t, f), &fc, ranges.Data);
             if (!g_font[t][f]) { fprintf(stderr, "字体加载失败 %s @%.1fpx\n", path, Bake(t, f)); return 2; }
             baked++;
             if (kTierW[t] > 0 && !MonoTier(t)) {
                 ImFontConfig fb; fb.SizePixels = Bake(t, f);
+                fb.FontDataOwnedByAtlas = false;
                 fb.FontNo = (4 + kTierW[t]) << 16;
                 fb.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
-                g_fontB[t][f] = io.Fonts->AddFontFromFileTTF(path, Bake(t, f), &fb, ranges.Data);
+                g_fontB[t][f] = io.Fonts->AddFontFromMemoryTTF(font_data[f].data(), (int)font_data[f].size(), Bake(t, f), &fb, ranges.Data);
                 if (!g_fontB[t][f]) {
                     fprintf(stderr, "粗体字形加载失败 %s @%.1fpx\n", path, Bake(t, f));
                     return 2;
@@ -8456,7 +8541,8 @@ int main(int argc, char** argv) {
                TIER_N, FACE_N, baked, dens, ww, wh, fw, fh);
     }
 
-    ImGui_ImplGlfw_InitForOpenGL(win, true);
+    glfw_backend_initialized = ImGui_ImplGlfw_InitForOpenGL(win, true);
+    if (!glfw_backend_initialized) return 2;
 #ifdef __APPLE__
     {
         Class c = objc_getClass("GLFWContentView");
@@ -8471,10 +8557,11 @@ int main(int argc, char** argv) {
     }
 #endif
 #ifdef __APPLE__
-    ImGui_ImplOpenGL3_Init("#version 150");
+    opengl_backend_initialized = ImGui_ImplOpenGL3_Init("#version 150");
 #else
-    ImGui_ImplOpenGL3_Init("#version 130");
+    opengl_backend_initialized = ImGui_ImplOpenGL3_Init("#version 130");
 #endif
+    if (!opengl_backend_initialized) return 2;
     // 屏头/菜单栏的品牌图是 GL 纹理，必须在上下文就绪之后建一次。
     BrandUpload();
     MarkUpload();   // 灯舱的三枚白形遮罩同一条命：上下文就绪后才能烘
@@ -8528,7 +8615,7 @@ int main(int argc, char** argv) {
             g_r31_account.clear();
             for (const auto& t : g_pd.tools) {
                 if (!t.present()) continue;
-                if (t.quota.known && (t.quota.five.known || t.quota.week.known)) {
+                if (R31QuotaAny(t)) {
                     g_r31_account = t.id;
                     break;
                 }
@@ -8749,10 +8836,33 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             }
         }
+        double screen_checked_at = -1;
         while (!glfwWindowShouldClose(win)) {
             glfwPollEvents();
             sb_pump();
 #ifdef __APPLE__
+            if (glfwGetTime() - screen_checked_at >= 1.0) {
+                screen_checked_at = glfwGetTime();
+                double x, y, width, height;
+                if (ap_work_area(&x, &y, &width, &height)) {
+                    const int nx = (int)std::lround(x), ny = (int)std::lround(y);
+                    const int nw = (int)std::lround(width), nh = (int)std::lround(height);
+                    if (nx != g_waX || ny != g_waY || nw != g_waW || nh != g_waH) {
+                        g_waX = nx; g_waY = ny; g_waW = nw; g_waH = nh;
+                        g_waKnown = true;
+                        g_budgetH = (float)nh;
+                        if (g_panelPosKnown) {
+                            const int panel_height = (int)(std::min({std::max(g_panelH, 400.0f), (float)nh, (float)kCanvasH}) + 0.5f);
+                            g_panelX = std::clamp(g_panelX, nx, nx + std::max(0, nw - kPanelW));
+                            g_panelY = std::clamp(g_panelY, ny, ny + std::max(0, nh - panel_height));
+                        }
+                        g_modeDirty = true;
+                        g_relayout = true;
+                        printf("[窗口] 工作区变化 %dx%d@(%d,%d)，重新定位\n", nw, nh, nx, ny);
+                        fflush(stdout);
+                    }
+                }
+            }
             // AGENTPING_REAL_CLICK="x,y"：在 HID 层发一次真鼠标按下/抬起（与用户的物理鼠标
             // 同一条系统路径，区别于 AGENTPING_CLICK 的合成按下）。诊断「真点击不生效」用。
             static const char* kRealClick = getenv("AGENTPING_REAL_CLICK");

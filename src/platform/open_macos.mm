@@ -33,7 +33,7 @@ struct Target {
 
 // 键＝采集器 id（与 scan.cpp 里 snap.id 同一套：qoder/claude/codex/zcode/workbuddy/opencode）
 const char* kIds[] = {"qoder", "claude", "codex", "zcode", "workbuddy", "opencode", "pi",
-                       "qwenworkcn", "dsh"};
+                       "qwenworkcn", "dsh", "gemini", "antigravity"};
 // cli_fmt：纯 CLI 的会话级 resume 命令。只有旗标在本机核实过的才写
 //（claude --resume 实测、pi --session 实测；codex 的 resume 旗标没核实，不猜，落 ③）。
 const Target kTargets[] = {
@@ -54,6 +54,8 @@ const Target kTargets[] = {
     // 会话活在 dsh 自己的桌面端里，也没有可核实的 resume 旗标（`dsh desktop` 明确拒绝
     // 由外部启动），cli_fmt 同样留空。
     {"/Applications/DeepSeek Harness.app", ".dsh/sessions", "", ""},
+    {"/Applications/Gemini.app", "Library/Caches/com.google.GeminiMacOS/Logs", "", ""},
+    {"/Applications/Antigravity.app", ".gemini/antigravity", "", ""},
 };
 const int kN = (int)(sizeof kTargets / sizeof kTargets[0]);
 
