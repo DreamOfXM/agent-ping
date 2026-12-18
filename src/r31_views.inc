@@ -2665,6 +2665,17 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
                     }
                     out.detail.push_back({m.model, v});
                 }
+            } else {
+                // 周行挂不上逐条读数，但「这格数字管哪些模型」必须答得出，否则组名那种粗标签
+                //（实测写着 Claude and GPT models，而这一路一个 GPT 配置都没有）就只能让人猜。
+                // 成员名取自端点写在这一组描述里的原文，与时间窗无关，所以周行用得上。
+                const std::vector<std::string> names = ap::pool_models(t.quota, pi);
+                if (!names.empty()) {
+                    out.key = t.id + ":quota:pool:" + pw.bucket;
+                    out.basis = T("r_pool_scope_basis", loc);
+                    for (const std::string& n : names)
+                        out.detail.push_back({n, T("r_pool_names_only", loc)});
+                }
             }
             readings.push_back(std::move(out));
         }

@@ -256,7 +256,29 @@ void group_tests() {
         // 明细只挂在 5 小时行：逐条配置的 quotaInfo 没有周窗，挂到周行上就是拿 5 小时的数冒充。
         check(ap::pool_window_configs(sum, 0).empty() && ap::pool_window_configs(sum, 2).empty(),
               "weekly rows get no per-config detail");
+        // 周行不给逐条读数，但得说清这一格管哪些模型；成员名与时间窗无关，所以两行都给得出。
+        check(ap::pool_models(sum, 0).size() == 5 && ap::pool_models(sum, 0) == ap::pool_models(sum, 1),
+              "the weekly row can name its own pool: membership is window-independent");
+        const std::vector<std::string> wk3p = ap::pool_models(sum, 2);
+        check(wk3p.size() == 2 && wk3p[0].find("Gemini") == std::string::npos &&
+              wk3p[1].find("Gemini") == std::string::npos,
+              "the third-party pool holds no Gemini model: two pools, not one");
     }
+    // 成员只认端点自己那句引导语。组名写着 "Claude and GPT models"，而它自己列的清单里一个
+    // GPT 都没有——照组名念就是替端点编成员，所以认不出引导语时宁可留空。
+    ap::Quota scope;
+    check(ap::parse_antigravity_summary(
+        "{\"response\":{\"groups\":["
+        "{\"displayName\":\"Claude and GPT models\",\"description\":\"Models within this group: "
+            "Claude Opus 5.5, Claude Sonnet 5.5\",\"buckets\":["
+            "{\"bucketId\":\"3p-weekly\",\"window\":\"weekly\",\"remainingFraction\":0.6}]},"
+        "{\"displayName\":\"Mystery\",\"description\":\"Nothing is listed here\",\"buckets\":["
+            "{\"bucketId\":\"mx-weekly\",\"window\":\"weekly\",\"remainingFraction\":0.5}]}]}}",
+        seen, scope), "scope sample parsed");
+    const std::vector<std::string> named = ap::pool_models(scope, 0);
+    check(named.size() == 2 && named[0] == "Claude Opus 5.5" && named[1] == "Claude Sonnet 5.5",
+          "pool members are copied verbatim from the endpoint's description");
+    check(ap::pool_models(scope, 1).empty(), "an unrecognized description invents no members");
     check(!ap::parse_antigravity_summary("not json", seen, sum) &&
           !ap::parse_antigravity_summary("{\"response\":{}}", seen, sum),
           "malformed or shapeless summary is refused, not silently empty");
@@ -476,6 +498,12 @@ int live_safe() {
                       << (1 - pw.reading.used) * 100 << "% resets_at=" << (long long)pw.reading.resets_at
                       << " configs=" << ap::pool_window_configs(snap.quota,
                               &pw - snap.quota.pool_windows.data()).size() << '\n';
+        for (const ap::Quota::PoolWindow& pw : snap.quota.pool_windows) {
+            std::cout << "  members[" << pw.bucket << "]";
+            for (const std::string& n : ap::pool_models(snap.quota,
+                     &pw - snap.quota.pool_windows.data())) std::cout << " |" << safe(n);
+            std::cout << '\n';
+        }
         for (const ap::QuotaRow& r : rows) {
             if (!r.known) continue;
             std::cout << "    row=" << safe(r.gid) << " configs=" << r.members.size()

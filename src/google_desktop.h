@@ -52,6 +52,9 @@ bool parse_antigravity_summary(const std::string& body, double seen_at, Quota& q
 /// 名字对不上就不挂（宁缺勿错，不拿读数相等当归属证据）。返回 model_windows 的下标。
 /// 逐条读数只有 5 小时窗，因此非 "5h" 的窗（含周窗）一律返回空——别拿 5 小时的明细当周明细。
 std::vector<size_t> pool_window_configs(const Quota& quota, size_t pool_index);
+/// 某一池到底管哪些模型：抄端点写在这一组描述里的模型名，与时间窗无关，所以周行也答得出
+/// 「这格 45% 管的是谁」。描述里认不出那句引导语就返回空——组名是粗标签，不能当成员清单。
+std::vector<std::string> pool_models(const Quota& quota, size_t pool_index);
 bool parse_antigravity_trajectories(const std::string& body, double observed_at,
                                   std::vector<Session>& sessions);
 

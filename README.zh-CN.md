@@ -101,7 +101,7 @@ brew uninstall agent-ping && brew untap DreamOfXM/agent-ping
 - **WorkBuddy** — `~/.workbuddy/workbuddy.db`、`~/.workbuddy/projects`：会话、token 用量
 - **OpenCode** — `~/.local/share/opencode/opencode.db`（认 `$XDG_DATA_HOME`）：标题、工作目录、更新时间、token 用量、工具状态（只读）
 - **Gemini 桌面 App** — `~/Library/Caches/com.google.GeminiMacOS/Logs`：它自己记的任务开始／计划／结束／触及上限，用来判「在跑」还是「在等」。只读这些事件行，不读聊天正文；这一路没有任何数值余额，界面就写未知
-- **Antigravity** — `~/.gemini/antigravity/daemon/hub_*` 加它自己的本地端口：任务的状态、工作目录、摘要与时间，还有端点自己报的每一格额度——逐条模型配置的 5 小时剩余比例与重置时刻，加上只有汇总接口才给的周窗。额度按「池 × 时间窗」一行一格，5 小时那行展开能逐条核对原始报数
+- **Antigravity** — `~/.gemini/antigravity/daemon/hub_*` 加它自己的本地端口：任务的状态、工作目录、摘要与时间，还有端点自己报的每一格额度——逐条模型配置的 5 小时剩余比例与重置时刻，加上只有汇总接口才给的周窗。额度按「池 × 时间窗」一行一格，5 小时那行展开能逐条核对原始报数；周行展开给的是端点在这一组里自己列出的成员模型（这一窗它只给整池一个比例，不逐条报数）。Gemini 那一池与第三方那一池的数字不会并成一处
 - **权益领取** — `~/.workbuddy/logs/main.log`、`~/Library/Application Support/com.qoder.app.stable/logs/*/main.log`、`~/.zcode/v2/logs/<日期>.log`：各家自己记的签到结果、可领状态、面值与作废时间
 - **账户余额** — `~/.codex/sessions/**`、`~/Library/Application Support/com.qoder.app.stable/logs/*/main.log`、`~/.zcode/v2/logs/<日期>.log`：各家记的「还剩多少／一共多少」，和写下时间
 - **Hook 收件箱** — `~/Library/Application Support/AgentPing/hooks/*.json`：等你回答的问题原文与选项。只有装过 hook 才有内容

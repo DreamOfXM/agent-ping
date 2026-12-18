@@ -600,6 +600,34 @@ std::vector<size_t> pool_window_configs(const Quota& quota, size_t pool_index) {
     return out;
 }
 
+std::vector<std::string> pool_models(const Quota& quota, size_t pool_index) {
+    std::vector<std::string> out;
+    if (pool_index >= quota.pool_windows.size()) return out;
+    // 只认「Models within this group:」后面那一串：端点哪天换个说法就返回空，
+    // 不拿整段描述或组名猜成员——组名「Claude and GPT models」里有 GPT，而实测这一路
+    // 一个 GPT 配置都没有，照组名念就是替端点编成员。
+    static const std::string kMarker = "Models within this group:";
+    const std::string& d = quota.pool_windows[pool_index].model_list;
+    size_t at = d.find(kMarker);
+    if (at == std::string::npos) return out;
+    at += kMarker.size();
+    const size_t end = d.find('\n', at);
+    const std::string tail = d.substr(at, end == std::string::npos ? std::string::npos : end - at);
+    size_t pos = 0;
+    while (pos < tail.size() && out.size() < 32) {
+        const size_t comma = tail.find(',', pos);
+        const std::string raw = tail.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        pos = comma == std::string::npos ? tail.size() : comma + 1;
+        const size_t a = raw.find_first_not_of(" \t.;");
+        if (a == std::string::npos) continue;
+        const size_t b = raw.find_last_not_of(" \t.;");
+        const std::string name = raw.substr(a, b - a + 1);
+        if (name.empty() || name.size() > 128) continue;
+        out.push_back(name);
+    }
+    return out;
+}
+
 std::vector<QuotaRow> quota_display_rows(const Quota& quota) {
     std::vector<QuotaRow> rows;
     for (size_t i = 0; i < quota.model_windows.size(); ++i) {
