@@ -5,6 +5,7 @@
 #include "google_desktop.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -416,9 +417,14 @@ struct GeminiUsageAx {
     bool attempted = false;
     bool ok = false;
     bool busy = false;
+    bool refresh = false;   // 这次读数配了刷新动作（开窗/切到用量页/切行重进），不是被动读
     double seen_at = 0;
     std::string text;
 };
+
+// 自家按 Gemini 的「设置…」会让 Gemini 被激活成前台 App（实测 applicationDidBecomeActive）。
+// >0 的这段里，面板的「失焦自动收」要认这是自家流程而不是用户切走了。
+std::atomic<int> g_gemini_ax_focus{0};
 
 NSString* ax_copy_string(AXUIElementRef el, CFStringRef attr) {
     CFTypeRef value = nullptr;
@@ -700,18 +706,45 @@ bool ax_usage_reading(AXUIElementRef win, bool expect_fresh, double started_at, 
     return false;
 }
 
+// 实时的前台 App pid：NSWorkspace.frontmostApplication 在扫描线程上读到的是旧缓存
+//（21:09/21:10 实测：设置窗关掉后它仍报 Finder，lsappinfo 已是 Gemini），不能拿它判断
+// 「现在前台是谁」。AX 的 focused application 是同步查询，拿到的才是当前前台。
+pid_t ax_front_pid() {
+    pid_t pid = 0;
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    if (!sys) return 0;
+    CFTypeRef fapp = nullptr;
+    if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &fapp) == kAXErrorSuccess && fapp) {
+        if (AXUIElementGetPid((AXUIElementRef)fapp, &pid) != kAXErrorSuccess) pid = 0;
+        CFRelease(fapp);
+    }
+    CFRelease(sys);
+    return pid;
+}
+
 GeminiUsageAx read_gemini_usage(int pid, bool due) {
     GeminiUsageAx result;
     if (pid <= 0 || !AXIsProcessTrusted()) return result;
-    NSRunningApplication* front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    pid_t front_pid = ax_front_pid();
+    NSRunningApplication* front =
+        front_pid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:front_pid] : nil;
+    if (!front) {
+        front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        front_pid = front ? front.processIdentifier : 0;
+    }
     const bool gemini_front =
-        front && [[front bundleIdentifier] isEqualToString:@"com.google.GeminiMacOS"];
+        front_pid == pid ||
+        (front && [[front bundleIdentifier] isEqualToString:@"com.google.GeminiMacOS"]);
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     if (!app) return result;
     struct Release {
         AXUIElementRef ref;
         ~Release() { if (ref) CFRelease(ref); }
     } app_guard{app}, win_guard{nullptr};
+    struct AxFocus {
+        bool on = false;
+        ~AxFocus() { if (on) g_gemini_ax_focus.fetch_sub(1); }
+    } ax_focus;
     NSMutableArray<NSString*>* labels = [NSMutableArray array];
     for (const std::string& label : ap::gemini_usage_page_labels())
         [labels addObject:@(label.c_str())];
@@ -722,6 +755,35 @@ GeminiUsageAx read_gemini_usage(int pid, bool due) {
     bool switched = false;
     NSString* restore_label = nil;
     bool on_usage = false;
+    // 把前台还给按菜单之前那家 App（AXPress 把 Gemini 顶成了前台，连正在打字的 Feishu
+    // 都会被抢）。只有此刻前台仍是 Gemini 才还——用户自己切走了就别再抢回来。
+    // [NSRunningApplication activateWithOptions:] 自 macOS 14 起在这台 26.x 上无效
+    //（open_macos.mm 10-29 实测）；AX 设 AXFrontmost 对 Finder 这种目标实测会被静默忽略
+    //（err=0 但前台不动）。改走 LaunchServices 的 openApplicationAtURL（在跑即带到前台，
+    // 21:08 实测 Gemini→Finder 成功）。
+    // 开窗后的失败早退（找不到窗/找不到行/切页没就绪）也得把前台还回去，不能只在大路尽头还。
+    auto restore_front = [&]() {
+        if (!opened) return;
+        pid_t now_pid = ax_front_pid();
+        if (now_pid <= 0) {
+            NSRunningApplication* cur = NSWorkspace.sharedWorkspace.frontmostApplication;
+            now_pid = cur ? cur.processIdentifier : 0;
+        }
+        if (!front || front.terminated) return;
+        if (now_pid != pid) return;
+        NSURL* url = front.bundleURL;
+        if (!url) return;
+        NSWorkspaceOpenConfiguration* cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        cfg.createsNewApplicationInstance = NO;
+        cfg.addsToRecentItems = NO;
+        cfg.promptsUserIfNeeded = NO;
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:cfg
+                                           completionHandler:^(NSRunningApplication* a, NSError* e) {
+                                               (void)a; (void)e;
+                                           }];
+        usleep(300000);
+    };
     if (win) {
         NSString* title = ax_copy_string(win, kAXTitleAttribute);
         on_usage = title && [labels containsObject:title];
@@ -736,14 +798,25 @@ GeminiUsageAx read_gemini_usage(int pid, bool due) {
             result.busy = true;
             return result;
         }
+        // 一开窗 Gemini 就会被激活约 1.5 秒：正在打字的人敲的键会落进它的设置窗。
+        // 等手停下来（≥2 秒没有输入事件）再开；busy 让下一轮扫描 15 秒后再看。
+        if (CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,
+                                                   kCGAnyInputEventType) < 2.0) {
+            result.busy = true;
+            return result;
+        }
         if (!ax_press_settings_menu(app)) return result;
         opened = true;
+        result.refresh = true;
+        ax_focus.on = true;
+        g_gemini_ax_focus.fetch_add(1);
         for (int wait = 0; wait < 25 && !win; ++wait) {
             usleep(80000);
             win = ax_copy_settings_window(app);
         }
         if (!win) {
             result.attempted = true;
+            restore_front();
             return result;
         }
         win_guard.ref = win;
@@ -766,11 +839,13 @@ GeminiUsageAx read_gemini_usage(int pid, bool due) {
         if (item) CFRelease(item);
         if (!row) {
             if (opened) ax_close_window(win);
+            restore_front();
             return result;
         }
         AXUIElementSetAttributeValue(row, kAXSelectedAttribute, kCFBooleanTrue);
         CFRelease(row);
         switched = true;
+        result.refresh = true;
         bool ready = false;
         for (int wait = 0; wait < 20 && !ready; ++wait) {
             usleep(60000);
@@ -779,6 +854,7 @@ GeminiUsageAx read_gemini_usage(int pid, bool due) {
         }
         if (!ready) {
             if (opened) ax_close_window(win);
+            restore_front();
             return result;
         }
     } else if (due && !gemini_front) {
@@ -797,6 +873,7 @@ GeminiUsageAx read_gemini_usage(int pid, bool due) {
                 AXUIElementSetAttributeValue(row, kAXSelectedAttribute, kCFBooleanTrue);
                 CFRelease(row);
                 switched = true;
+                result.refresh = true;
             }
         }
     }
@@ -815,6 +892,7 @@ GeminiUsageAx read_gemini_usage(int pid, bool due) {
             if (!check) break;
             CFRelease(check);
         }
+        restore_front();
     } else if (switched && restore_label.length) {
         int nodes = 0;
         AXUIElementRef item = ax_copy_labeled(win, @[restore_label], 0, nodes);
@@ -831,6 +909,8 @@ GeminiUsageAx read_gemini_usage(int pid, bool due) {
 }
 
 namespace ap {
+
+bool google_desktop_auto_refresh_active() { return g_gemini_ax_focus.load() > 0; }
 
 GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
                                                    const std::string& cached_endpoint,
@@ -854,6 +934,7 @@ GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
             out.gemini_usage_attempted = usage.attempted;
             out.gemini_usage_ok = usage.ok;
             out.gemini_usage_busy = usage.busy;
+            out.gemini_usage_refresh = usage.refresh;
             out.gemini_usage_seen_at = usage.seen_at;
             out.gemini_usage_text = std::move(usage.text);
         }

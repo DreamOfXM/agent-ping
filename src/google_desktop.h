@@ -104,6 +104,7 @@ struct GoogleDesktopPlatformResult {
     bool gemini_usage_attempted = false;
     bool gemini_usage_ok = false;
     bool gemini_usage_busy = false;  // Gemini 在前台：不抢它的窗口，稍后再试
+    bool gemini_usage_refresh = false;  // 这次读数配了刷新动作（开窗/切到用量页/切行重进）
     double gemini_usage_seen_at = 0;
     std::string gemini_usage_text;   // 用量页的 AXStaticText，一行一条（有上限）
     bool antigravity_available = false;
@@ -125,6 +126,9 @@ GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
                                                    const std::string& cached_endpoint,
                                                    double quota_refresh_after,
                                                    double gemini_usage_refresh_after);
+/// 读 Gemini 用量页时会 AXPress 它的「设置…」：那 1–2 秒里 Gemini 被激活成前台 App。
+/// 面板的「失焦自动收」认这段是自家流程，不是用户切走了。
+bool google_desktop_auto_refresh_active();
 std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now,
                                          double window_start);
 

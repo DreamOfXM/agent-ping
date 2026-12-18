@@ -7617,6 +7617,9 @@ static double g_focus_hide_at = -10;    // 上一次「失焦自动收」的时�
 /// g_focus_hide_at 把那紧随其后的一击按「收」处理。横幅不在这条里：它拍板过不点不收。
 static void HideOnFocusLoss() {
     if (g_shot_to || g_bannerActive || !g_panelVisible) return;
+    // 读 Gemini 用量页要 AXPress 它的「设置…」：那 1–2 秒里 Gemini 会被激活成前台，
+    // App 跟着退前台。这是自家流程，不是用户切走了——不乱收面板（平台层读完把前台还回来）。
+    if (ap::google_desktop_auto_refresh_active()) return;
     HidePanel();
     g_focus_hide_at = glfwGetTime();
     printf("[面板] 切到别的 App，自动收起\n");

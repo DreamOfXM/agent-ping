@@ -1519,17 +1519,19 @@ static float R31QuotaPill(ImDrawList* dl, float rightX, float cy, const UIRow& r
         const float pw = tw + 16.0f;
         const float px = rightX - pw;
         if (px < limitL) continue;
+        // 旧读数也要读得见：老版本 stale 把底/框/字一起压到 12/26/160 + 灰数，
+        // 实拍看起来就是「这行没有额度胶囊」。淡一档表示旧，不等于隐身。
         dl->AddRectFilled(ImVec2(px, cy - 9.0f), ImVec2(px + pw, cy + 9.0f),
-                          WithA(k31Blue, stale ? 12 : 24), 9.0f);
+                          WithA(k31Blue, stale ? 18 : 24), 9.0f);
         dl->AddRect(ImVec2(px, cy - 9.0f), ImVec2(px + pw, cy + 9.0f),
-                    WithA(k31Blue, stale ? 26 : 58), 9.0f, 0, 1.0f);
+                    WithA(k31Blue, stale ? 44 : 58), 9.0f, 0, 1.0f);
         float cx = px + 8.0f;
         for (size_t i = 0; i < n; i++) {
-            if (i) cx = R31Mid(dl, cx + 4.0f, cy, dot, loc, WithA(k31Muted, 150), T_S9) + 4.0f;
+            if (i) cx = R31Mid(dl, cx + 4.0f, cy, dot, loc, WithA(k31Muted, 170), T_S9) + 4.0f;
             if (!segs[i].lab.empty())
-                cx = R31Mid(dl, cx, cy, segs[i].lab, loc, WithA(k31Blue, stale ? 160 : 215),
+                cx = R31Mid(dl, cx, cy, segs[i].lab, loc, WithA(k31Blue, stale ? 190 : 215),
                             T_S9) + 3.0f;
-            cx = R31Mid(dl, cx, cy, segs[i].val, loc, stale ? k31Muted : k31Fg, T_S10B);
+            cx = R31Mid(dl, cx, cy, segs[i].val, loc, stale ? WithA(k31Fg, 200) : k31Fg, T_S10B);
         }
         AddHit(g_hits, px, cy - 9.0f, px + pw, cy + 9.0f, HIT_TAB31, 1104, 6, loc,
                T("r_account_limits", loc), 0);

@@ -1143,6 +1143,7 @@ GoogleDesktopPlatformResult google_desktop_platform(const std::string&, const st
                                                    double) {
     return {};
 }
+bool google_desktop_auto_refresh_active() { return false; }
 #endif
 
 std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, double window_start) {
@@ -1190,9 +1191,12 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
     if (platform.gemini_usage_busy) {
         cache.gemini_usage_refresh_after = now + 15.0;
     } else if (platform.gemini_usage_attempted) {
-        // 界面快照的读取节奏：一般是 5 分钟再读；读到的是 App 没刷新过的旧快照
-        //（「更新时间：N 分钟前」）就 90 秒后重进该页再试——App 的缓存够旧时切页会自己拉新。
-        cache.gemini_usage_refresh_after = now + 300.0;
+        // 读取节奏：只有真做过刷新动作（开窗/切到「用量限额」/切行重进该页）的那次读
+        // 才重置 5 分钟的定时。页面本来就停在用量页时的被动读不动它——否则每 3 秒一轮
+        // 的重扫会一直把定时往后推，due 永远到不了，切行刷新就再也不会发生
+        //（2026-12-18 实测：设置窗停在用量页，App 每轮回写 now+90，quota 卡在几小时前的快照）。
+        const bool refreshed = platform.gemini_usage_refresh;
+        if (refreshed) cache.gemini_usage_refresh_after = now + 300.0;
         GeminiUsageReading reading;
         bool accepted = false;
         if (platform.gemini_usage_ok && platform.gemini_usage_seen_at > 0) {
@@ -1213,24 +1217,29 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
         }
         Quota& quota = cache.gemini_quota;
         if (accepted) {
-            if (reading.age_known && reading.age_seconds > 60.0)
-                cache.gemini_usage_refresh_after = now + 90.0;
             const double snapshot = reading.age_known
                 ? std::max(0.0, platform.gemini_usage_seen_at - reading.age_seconds)
                 : platform.gemini_usage_seen_at;
+            // 「更新时间」是服务器那份用量数据最后一次变动的时刻，不是我们读它的时刻：
+            // 没人用的账号会一直显示「N 分钟前」。所以只有真做过刷新动作的那次读，
+            // seen_at 才敢记读到的墙钟；被动读只能信页面自报的快照时间，且不许把
+            // 已经核实过的 seen_at 往回拨。
+            const auto stamp = [&](double old) {
+                return refreshed ? platform.gemini_usage_seen_at : std::max(old, snapshot);
+            };
             if (reading.five_known) {
                 quota.five.known = true;
                 quota.five.used = reading.five_used;
                 quota.five.resets_at = reading.five_resets_at;
                 quota.five.window_min = 300;
-                quota.five.seen_at = snapshot;
+                quota.five.seen_at = stamp(quota.five.seen_at);
             }
             if (reading.week_known) {
                 quota.week.known = true;
                 quota.week.used = reading.week_used;
                 quota.week.resets_at = reading.week_resets_at;
                 quota.week.window_min = 7 * 1440;
-                quota.week.seen_at = snapshot;
+                quota.week.seen_at = stamp(quota.week.seen_at);
             }
             if (reading.points_known) {
                 quota.balance.known = true;
@@ -1239,7 +1248,7 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
                 quota.balance.unit = "点数";
                 quota.balance.label = "AI 点数";
                 quota.balance.period_end = 0;
-                quota.balance.seen_at = snapshot;
+                quota.balance.seen_at = stamp(quota.balance.seen_at);
             }
             if (quota.five.known || quota.week.known || quota.balance.known) quota.known = true;
             quota.read_failed = false;
