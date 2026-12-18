@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 
@@ -1948,15 +1949,26 @@ AgentSnap scan_workbuddy(const std::string& name, const std::string& db_path,
         snap.yday_hourly = ys.hourly;
     }
 #ifdef __APPLE__
-    // 账户积分（v8 补）：WorkBuddy 的「积分余额」只在头像弹出菜单里现拉现显，
-    // 平时 AX 读不到。策略：每次扫描都置 AX 开关试读（菜单开着就能抓到），
-    // 抓到的读数落在我们自己的 state 里；菜单关着时用最后一次的值，
-    // 卡面按「上次读取 时刻」呈现——不编数，也不因为菜单关了就整卡消失。
+    // 账户积分：WorkBuddy 的「积分余额」「套餐」只在头像（账号）弹出菜单里现拉现显，
+    // 平时 AX 读不到。策略（v0.1.26 实测 5.13.2）：菜单开着就纯被动读（不动用户的
+    // 菜单）；关着时最多每 300 秒主动来一次——系统空闲 ≥2 秒且 WorkBuddy 不在前台时，
+    // ap_ax_workbuddy_points 自己按开菜单、读、再按回去并还前台。抓到的读数落在
+    // wb-points.txt；读不到时用最后一次的值，卡面按「上次读取 时刻」呈现——不编数。
     {
-        char buf[2048] = {0};
+        static std::mutex wb_mutex;
+        static double wb_last_open_try = 0;
+        char buf[8192] = {0};
         const double tnow = (double)std::time(nullptr);
         double pts = -1;
-        if (ap_ax_texts("WorkBuddy", "com.tencent.workbuddy.mac", buf, (int)sizeof buf, 512)) {
+        std::string plan;
+        bool allow_open = false;
+        {
+            std::lock_guard<std::mutex> lock(wb_mutex);
+            allow_open = tnow - wb_last_open_try >= 300.0;
+            if (allow_open) wb_last_open_try = tnow;   // 主动试过就记时（无论成败）
+        }
+        bool opened = false;
+        if (ap_ax_workbuddy_points(allow_open, &opened, buf, (int)sizeof buf, 512)) {
             std::vector<std::string> segs;
             const char* q = buf;
             while (*q) {
@@ -1984,6 +1996,9 @@ AgentSnap scan_workbuddy(const std::string& name, const std::string& db_path,
                 }
                 return -1;
             };
+            for (size_t i = 0; i + 1 < segs.size(); i++) {
+                if (segs[i] == "套餐" && !segs[i + 1].empty()) { plan = segs[i + 1].substr(0, 32); break; }
+            }
             for (size_t i = 0; i < segs.size(); i++) {
                 const size_t at = segs[i].find("积分余额");
                 if (at == std::string::npos) continue;
@@ -2004,6 +2019,7 @@ AgentSnap scan_workbuddy(const std::string& name, const std::string& db_path,
             snap.quota.balance.unit = "积分";
             snap.quota.balance.label = "积分余额";
             snap.quota.balance.seen_at = tnow;
+            if (!plan.empty()) snap.quota.plan = plan;
             FILE* pf = fopen(pts_path.c_str(), "w");
             if (pf) {
                 fprintf(pf, "%.2f %lld", pts, (long long)tnow);

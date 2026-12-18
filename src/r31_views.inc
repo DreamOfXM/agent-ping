@@ -1407,17 +1407,26 @@ static float R31WaitRow(ImDrawList* dl, float x, float y, float w, const UIRow& 
     if (!r.question.empty())
         DrawTextRun(dl, mx, TextTop(y + 50.0f, 17.0f, T_S115, loc),
                     ClipToWidth(r.question, mainR - mx, loc, T_S115), loc, k31Sec, T_S115);
-    // row-usage：y+71..+85。稿子 r.tokens!=null 才有这一行 —— 没有 token 明细整行不画。
+    // row-usage：y+71..+85。这一行念的是「已用多少」，每段都带「已用」前缀——右边胶囊念的
+    // 才是「剩多少」；裸写 tokens/Credits 会被读成余额。缺哪格整格不画（has_tokens 与
+    // has_credits 各自为政，Qoder 只有 Credits 也照样有一行）。
     float usageR = mx;
+    bool usage_drawn = false;
     if (r.has_tokens) {
-        usageR = R31Mid(dl, mx, y + 78.0f, R31Compact((double)r.tokens) + " tokens", loc,
+        usageR = R31Mid(dl, mx, y + 78.0f, RFmt(T("r_used_tokens", loc),
+                                                R31Compact((double)r.tokens).c_str()), loc,
                         k31Muted, T_S9);
-        if (r.has_credits) {
+        usage_drawn = true;
+    }
+    if (r.has_credits) {
+        if (usage_drawn) {
             dl->AddRectFilled(ImVec2(usageR + 3.0f, y + 74.0f),
                               ImVec2(usageR + 4.0f, y + 82.0f), k31Line);
-            usageR = R31Mid(dl, usageR + 7.0f, y + 78.0f, R31Num(r.credits) + " Credits", loc,
-                            k31Muted, T_S9);
+            usageR += 7.0f;
         }
+        usageR = R31Mid(dl, usageR, y + 78.0f, RFmt(T("r_used_credits", loc),
+                                                    R31Num(r.credits).c_str()), loc,
+                        k31Muted, T_S9);
     }
     // 待处理的行也要带额度胶囊。ZCode 这类常常只以「待查看」落在这里，
     // 只在运行中的卡上有胶囊的话，最该看的那两个窗口反而找不到。
@@ -1650,10 +1659,11 @@ static float R31RunCard(ImDrawList* dl, float x, float y, float w, const UIRow& 
             // 用量接在轮次后面，同一条基线：中间一颗「·」隔开，读起来是一句。
             float ux = R31Mid(dl, cx + 6.0f, cy, "·", loc, WithA(k31Muted, 140), T_S10) + 6.0f;
             std::string u;
-            if (r.has_tokens) u = R31Compact((double)r.tokens) + " tokens";
+            if (r.has_tokens)
+                u = RFmt(T("r_used_tokens", loc), R31Compact((double)r.tokens).c_str());
             if (r.has_credits) {
                 if (!u.empty()) u += " · ";
-                u += R31Num(r.credits) + " Credits";
+                u += RFmt(T("r_used_credits", loc), R31Num(r.credits).c_str());
             }
             DrawTextRun(dl, ux, TextMid(cy, T_S10, loc),
                         ClipToWidth(u, leftLimit - ux, loc, T_S10), loc, k31Sec, T_S10);

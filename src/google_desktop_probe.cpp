@@ -381,6 +381,33 @@ void trajectory_tests() {
     check(!ap::parse_antigravity_trajectories("{\"trajectorySummaries\":[]}",now,sessions) && sessions.empty(),
           "malformed tasks clears live state");
     check(ap::parse_antigravity_trajectories("{\"trajectorySummaries\":{}}",now,sessions) && sessions.empty(),"empty tasks successful");
+
+    // GetCascadeTrajectorySteps 的 modelUsage：int64 是字符串，两种都认；outputTokens 已含
+    // thinking/response 不叠加；同一 messageId 只记一次；cacheReadTokens 可缺省。
+    ap::UsageParts parts;
+    check(ap::parse_antigravity_step_usage(
+        "{\"steps\":[{\"type\":\"CASCADE_STEP_TYPE_PLANNER_RESPONSE\","
+        "\"status\":\"CASCADE_STEP_STATUS_DONE\",\"plannerResponse\":{\"response\":\"private fixture\"},"
+        "\"metadata\":{\"modelUsage\":{\"messageId\":\"m1\",\"inputTokens\":\"23012\","
+        "\"outputTokens\":\"306\",\"responseOutputTokens\":\"144\",\"thinkingOutputTokens\":\"162\","
+        "\"cacheReadTokens\":\"23013\"}}},"
+        "{\"metadata\":{\"modelUsage\":{\"messageId\":\"m2\",\"inputTokens\":2780,\"outputTokens\":12}}},"
+        "{\"metadata\":{\"modelUsage\":{\"messageId\":\"m1\",\"inputTokens\":\"99999\","
+        "\"outputTokens\":\"99999\",\"cacheReadTokens\":\"99999\"}}},"
+        "{\"metadata\":{}}]}",parts) &&
+        parts.input == 23012 + 2780 && parts.output == 306 + 12 && parts.cache_read == 23013 &&
+        parts.cache_write == 0 && parts.total() == 23012 + 2780 + 306 + 12 + 23013,
+        "step usage sums string and numeric int64 once per message");
+    check(ap::parse_antigravity_step_usage("{\"steps\":[]}",parts) && parts.total() == 0,
+          "empty steps zero usage");
+    check(ap::parse_antigravity_step_usage(
+        "{\"steps\":[{\"metadata\":{\"modelUsage\":{\"messageId\":\"m3\",\"inputTokens\":\"-5\","
+        "\"outputTokens\":\"1e3\",\"cacheReadTokens\":\"abc\"}}}]}",parts) && parts.total() == 0,
+        "nonsense token fields ignored");
+    check(!ap::parse_antigravity_step_usage("{\"steps\":{}}",parts) &&
+          !ap::parse_antigravity_step_usage("not json",parts) &&
+          !ap::parse_antigravity_step_usage("{\"trajectory\":{}}",parts) &&
+          !ap::parse_antigravity_step_usage("",parts),"malformed steps rejected");
 }
 
 void gemini_tests() {

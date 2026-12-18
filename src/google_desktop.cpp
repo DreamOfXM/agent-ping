@@ -8,8 +8,10 @@
 #include <ctime>
 #include <filesystem>
 #include <fcntl.h>
+#include <map>
 #include <mutex>
 #include <sys/stat.h>
+#include <unordered_set>
 #include <unistd.h>
 
 namespace ap {
@@ -717,6 +719,57 @@ bool parse_antigravity_trajectories(const std::string& body, double observed_at,
 
 namespace {
 
+bool usage_count(const Json& obj, const char* key, long& out) {
+    const Json* v = obj.at(key);
+    if (!v) return false;
+    if (v->kind == Json::NUM) {
+        if (!std::isfinite(v->num) || v->num < 0 || v->num > 1e15) return false;
+        out = static_cast<long>(v->num);
+        return true;
+    }
+    if (v->kind != Json::STR || v->str.empty() || v->str.size() > 15) return false;
+    long long x = 0;
+    for (char c : v->str) {
+        if (c < 48 || c > 57) return false;
+        x = x * 10 + (c - 48);
+        if (x > 1000000000000000LL) return false;
+    }
+    out = static_cast<long>(x);
+    return true;
+}
+
+}  // namespace
+
+bool parse_antigravity_step_usage(const std::string& body, UsageParts& out) {
+    out = {};
+    if (body.size() > google_desktop_steps_max_bytes) return false;
+    Json j;
+    if (!document(body, j)) return false;
+    const Json* steps = j.at("steps");
+    if (!steps || steps->kind != Json::ARR || steps->arr.size() > 65536) return false;
+    std::unordered_set<std::string> seen;
+    for (const Json& step : steps->arr) {
+        if (step.kind != Json::OBJ) continue;
+        const Json* metadata = step.at("metadata");
+        if (!metadata || metadata->kind != Json::OBJ) continue;
+        const Json* usage = metadata->at("modelUsage");
+        if (!usage || usage->kind != Json::OBJ) continue;
+        if (const std::string* id = usage->str_at("messageId"); id && !id->empty()) {
+            if (!seen.insert(*id).second) continue;
+        }
+        long input = 0, output = 0, cache = 0;
+        usage_count(*usage, "inputTokens", input);
+        usage_count(*usage, "outputTokens", output);
+        usage_count(*usage, "cacheReadTokens", cache);
+        if (input > LONG_MAX - out.input || output > LONG_MAX - out.output ||
+            cache > LONG_MAX - out.cache_read) return false;
+        out.input += input; out.output += output; out.cache_read += cache;
+    }
+    return true;
+}
+
+namespace {
+
 struct UsageAffix { const char* prefix; const char* suffix; };
 
 std::string usage_trim(const std::string& s) {
@@ -1140,7 +1193,7 @@ bool parse_gemini_usage_text(const std::vector<std::string>& lines, double now,
 
 #if !defined(__APPLE__) || defined(AP_GOOGLE_DESKTOP_PURE_PROBE)
 GoogleDesktopPlatformResult google_desktop_platform(const std::string&, const std::string&, double,
-                                                   double) {
+                                                   double, const std::vector<std::string>&) {
     return {};
 }
 bool google_desktop_auto_refresh_active() { return false; }
@@ -1156,13 +1209,24 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
         double quota_refresh_after = 0;
         Quota gemini_quota;
         double gemini_usage_refresh_after = 0;
+        struct AgUsage {
+            bool known = false;
+            UsageParts parts;
+            double attempt_at = 0;
+            int fail_count = 0;
+            double snapshot_activity = 0;
+            bool snapshot_running = false;
+            bool refreshed = false;
+        };
+        std::map<std::string, AgUsage> ag_usage;
+        std::vector<std::string> ag_want;
     };
     static Cache cache;
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
     if (cache.home != home) { cache = {}; cache.home = home; }
     auto platform = google_desktop_platform(home,cache.endpoint,cache.quota_refresh_after,
-                                            cache.gemini_usage_refresh_after);
+                                            cache.gemini_usage_refresh_after,cache.ag_want);
     AgentSnap gemini;
     gemini.id = "gemini"; gemini.name = "Gemini"; gemini.client = "App";
     gemini.available = platform.gemini_available;
@@ -1271,6 +1335,7 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
     antigravity.scan_error = platform.antigravity_error;
     if (!platform.endpoint_key.empty() && platform.endpoint_key != cache.endpoint) {
         cache.endpoint = platform.endpoint_key; cache.quota = {}; cache.quota_refresh_after = 0;
+        cache.ag_usage.clear(); cache.ag_want.clear();
     }
     if (platform.endpoint_key.empty()) {
         cache.quota.read_failed = true;
@@ -1295,8 +1360,68 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
     }
     antigravity.quota = cache.quota;
     if (platform.tasks_ok) {
-        if (!parse_antigravity_trajectories(platform.tasks_json,platform.tasks_seen_at,antigravity.sessions))
+        const double ag_now = platform.tasks_seen_at > 0 ? platform.tasks_seen_at : now;
+        // 落实上一轮请求的 GetCascadeTrajectorySteps：带回 body 的更新读数；没带回的
+        // 记一次失败做退避（已经读到的旧读数保留，不因一次刷新失败就抹掉）。
+        std::unordered_set<std::string> returned;
+        for (const auto& steps : platform.trajectory_steps) {
+            returned.insert(steps.id);
+            Cache::AgUsage& slot = cache.ag_usage[steps.id];
+            slot.attempt_at = steps.seen_at > 0 ? steps.seen_at : ag_now;
+            UsageParts parts;
+            if (parse_antigravity_step_usage(steps.body, parts)) {
+                slot.known = true; slot.parts = parts; slot.fail_count = 0; slot.refreshed = true;
+            } else if (slot.fail_count < 30) ++slot.fail_count;
+        }
+        for (const auto& id : cache.ag_want) {
+            if (!returned.count(id)) {
+                Cache::AgUsage& slot = cache.ag_usage[id];
+                if (slot.fail_count < 30) ++slot.fail_count;
+            }
+        }
+        cache.ag_want.clear();
+        if (!parse_antigravity_trajectories(platform.tasks_json,platform.tasks_seen_at,antigravity.sessions)) {
             antigravity.scan_error = "Antigravity task response malformed";
+        } else {
+            std::unordered_set<std::string> live;
+            for (auto& session : antigravity.sessions) {
+                live.insert(session.id);
+                Cache::AgUsage& slot = cache.ag_usage[session.id];
+                const bool running = session.state == ST_WORKING;
+                if (slot.refreshed) {
+                    slot.refreshed = false;
+                    slot.snapshot_activity = session.last_activity;
+                    slot.snapshot_running = running;
+                }
+                if (slot.known && slot.parts.total() > 0) {
+                    session.usage = slot.parts;
+                    session.tokens = slot.parts.total();
+                }
+                // 下一轮要不要重取这条轨迹的 steps：第一次见立刻要；跑着的每 8 秒重取；
+                // 没读到过的一分钟一搏；静止后刚停下/活动有变再补一读（均带失败退避）。
+                bool need = false;
+                if (slot.attempt_at <= 0) need = true;
+                else {
+                    const double since = ag_now - slot.attempt_at;
+                    const double backoff = slot.fail_count > 0
+                        ? std::min(300.0, 15.0 * static_cast<double>(slot.fail_count)) : 0.0;
+                    if (running) need = since >= std::max(8.0, backoff);
+                    else if (!slot.known) need = since >= std::max(60.0, backoff);
+                    else if (slot.snapshot_running || session.last_activity != slot.snapshot_activity)
+                        need = since >= std::max(15.0, backoff);
+                }
+                if (need && cache.ag_want.size() < 8) {
+                    cache.ag_want.push_back(session.id);
+                    slot.attempt_at = ag_now;
+                }
+            }
+            if (cache.ag_usage.size() > 96) {
+                for (auto it = cache.ag_usage.begin(); it != cache.ag_usage.end();) {
+                    if (!live.count(it->first)) it = cache.ag_usage.erase(it);
+                    else ++it;
+                }
+            }
+        }
     }
     return {std::move(gemini),std::move(antigravity)};
 }

@@ -174,6 +174,7 @@ struct CurlRequestContext {
     bool open_attempted = false;
     std::size_t header_bytes = 0;
     std::string body;
+    std::size_t max_body = ap::google_desktop_max_bytes;
     Deadline last_activity = Clock::now();
     curl_off_t downloaded = 0;
     curl_off_t uploaded = 0;
@@ -282,7 +283,8 @@ int already_connected_socket(void* user, curl_socket_t fd, curlsocktype purpose)
 
 size_t receive_body(char* data, size_t size, size_t count, void* user) noexcept {
     auto& context = *static_cast<CurlRequestContext*>(user);
-    const auto left = ap::google_desktop_max_bytes - context.body.size();
+    if (context.body.size() > context.max_body) return 0;
+    const auto left = context.max_body - context.body.size();
     if (!size || count > left / size || Clock::now() >= context.deadline) return 0;
     const auto bytes = size * count;
     try { context.body.append(data,bytes); } catch (...) { return 0; }
@@ -329,7 +331,9 @@ struct RequestResult {
 };
 
 RequestResult perform_request(const ap::AntigravityHub& hub, const std::string& method,
-                              const std::string& process_identity, Deadline shared_deadline) noexcept {
+                              const std::string& process_identity, Deadline shared_deadline,
+                              const std::string& payload = "{}",
+                              std::size_t max_body = ap::google_desktop_max_bytes) noexcept {
     try {
         static std::once_flag once;
         static CURLcode initialized = CURLE_FAILED_INIT;
@@ -339,6 +343,7 @@ RequestResult perform_request(const ap::AntigravityHub& hub, const std::string& 
         const auto deadline = std::min(shared_deadline,started + std::chrono::milliseconds(3500));
         CurlRequestContext context{hub,process_identity,deadline,
             std::min(deadline,started + std::chrono::milliseconds(2500))};
+        context.max_body = max_body;
         CurlHeaders headers;
         std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> easy(curl_easy_init(),&curl_easy_cleanup);
         if (!easy || !remaining_ms(deadline)) return {};
@@ -363,10 +368,11 @@ RequestResult perform_request(const ap::AntigravityHub& hub, const std::string& 
             !option(CURLOPT_COOKIEJAR,static_cast<const char*>(nullptr)) ||
             !option(CURLOPT_NOSIGNAL,1L) || !option(CURLOPT_FRESH_CONNECT,1L) || !option(CURLOPT_FORBID_REUSE,1L) ||
             !option(CURLOPT_HTTP_VERSION,static_cast<long>(CURL_HTTP_VERSION_1_1)) || !option(CURLOPT_HTTP09_ALLOWED,0L) ||
-            !option(CURLOPT_POST,1L) || !option(CURLOPT_POSTFIELDS,"{}") || !option(CURLOPT_POSTFIELDSIZE,2L) ||
+            !option(CURLOPT_POST,1L) || !option(CURLOPT_POSTFIELDS,payload.data()) ||
+            !option(CURLOPT_POSTFIELDSIZE,static_cast<long>(payload.size())) ||
             !option(CURLOPT_HTTPHEADER,headers.list) ||
             !option(CURLOPT_CONNECTTIMEOUT_MS,connect_ms) || !option(CURLOPT_TIMEOUT_MS,resource_ms) ||
-            !option(CURLOPT_MAXFILESIZE_LARGE,static_cast<curl_off_t>(ap::google_desktop_max_bytes)) ||
+            !option(CURLOPT_MAXFILESIZE_LARGE,static_cast<curl_off_t>(max_body)) ||
             !option(CURLOPT_OPENSOCKETFUNCTION,static_cast<curl_opensocket_callback>(open_verified_socket)) ||
             !option(CURLOPT_OPENSOCKETDATA,&context) ||
             !option(CURLOPT_SOCKOPTFUNCTION,static_cast<curl_sockopt_callback>(already_connected_socket)) ||
@@ -387,10 +393,13 @@ RequestResult perform_request(const ap::AntigravityHub& hub, const std::string& 
 }
 
 std::future<RequestResult> begin_request(const ap::AntigravityHub& hub, const char* method,
-                                        const std::string& process_identity, Deadline deadline) {
+                                        const std::string& process_identity, Deadline deadline,
+                                        const std::string& payload = "{}",
+                                        std::size_t max_body = ap::google_desktop_max_bytes) {
     try {
-        return std::async(std::launch::async,[hub,method = std::string(method),process_identity,deadline] {
-            return perform_request(hub,method,process_identity,deadline);
+        return std::async(std::launch::async,[hub,method = std::string(method),process_identity,deadline,
+                                              payload,max_body] {
+            return perform_request(hub,method,process_identity,deadline,payload,max_body);
         });
     } catch (...) { return {}; }
 }
@@ -915,7 +924,8 @@ bool google_desktop_auto_refresh_active() { return g_gemini_ax_focus.load() > 0;
 GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
                                                    const std::string& cached_endpoint,
                                                    double quota_refresh_after,
-                                                   double gemini_usage_refresh_after) {
+                                                   double gemini_usage_refresh_after,
+                                                   const std::vector<std::string>& trajectory_ids) {
     @autoreleasepool {
         GoogleDesktopPlatformResult out;
         NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
@@ -983,10 +993,50 @@ GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
             out.quota_ok = finish_request(quota,out.quota_json,out.quota_seen_at);
             out.summary_ok = finish_request(summary,out.summary_json,out.summary_seen_at);
         }
+        // 已用 tokens：上层挑好的几条 trajectory 逐条取 GetCascadeTrajectorySteps。
+        // 请求体只含 cascadeId（字符集白名单，拒绝其它字符）；任何一条失败只丢那一条，
+        // 不算进 antigravity_error，也不记录响应内容。
+        std::vector<std::string> steps_ids;
+        auto storable_id = [](const std::string& id) {
+            if (id.empty() || id.size() > 128) return false;
+            for (char c : id)
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+            return true;
+        };
+        for (const auto& id : trajectory_ids) {
+            if (steps_ids.size() >= 8) break;
+            if (!storable_id(id)) continue;
+            if (std::find(steps_ids.begin(),steps_ids.end(),id) == steps_ids.end()) steps_ids.push_back(id);
+        }
+        const bool steps_endpoint_ok = process_context(hub.pid,checked_identity) &&
+            checked_identity == process_identity && owns_listener(hub.pid,hub.http_port);
+        if (steps_endpoint_ok && !steps_ids.empty()) {
+            const auto steps_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
+            std::vector<std::pair<std::string,std::future<RequestResult>>> pending;
+            pending.reserve(steps_ids.size());
+            for (const auto& id : steps_ids) {
+                pending.emplace_back(id, begin_request(hub,"GetCascadeTrajectorySteps",process_identity,
+                                                       steps_deadline,
+                                                       "{\"cascadeId\":\"" + id + "\"}",
+                                                       ap::google_desktop_steps_max_bytes));
+            }
+            for (auto& item : pending) {
+                if (!item.second.valid()) continue;
+                try {
+                    RequestResult result = item.second.get();
+                    if (!result.ok || result.body.empty()) continue;
+                    GoogleDesktopPlatformResult::TrajectorySteps steps;
+                    steps.id = item.first; steps.body = std::move(result.body); steps.seen_at = result.seen_at;
+                    out.trajectory_steps.push_back(std::move(steps));
+                } catch (...) {}
+            }
+        }
         if (!process_context(hub.pid,checked_identity) || checked_identity != process_identity ||
             !owns_listener(hub.pid,hub.http_port)) {
             out.tasks_ok = false; out.quota_ok = false; out.summary_ok = false;
             out.tasks_json.clear(); out.quota_json.clear(); out.summary_json.clear();
+            out.trajectory_steps.clear();
             out.tasks_seen_at = 0; out.quota_seen_at = 0; out.summary_seen_at = 0;
             out.endpoint_key.clear();
             out.antigravity_error = "Antigravity local endpoint changed";

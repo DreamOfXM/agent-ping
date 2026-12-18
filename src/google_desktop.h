@@ -8,6 +8,8 @@
 namespace ap {
 
 constexpr std::size_t google_desktop_max_bytes = 2 * 1024 * 1024;
+/// 逐条轨迹 steps 的响应上限：实测一条 494 步的轨迹约 2.4MB，留余量但不开放无界。
+constexpr std::size_t google_desktop_steps_max_bytes = 8 * 1024 * 1024;
 constexpr double gemini_desktop_stale_seconds = 120;
 
 struct GeminiLogEvent {
@@ -80,6 +82,12 @@ std::vector<size_t> pool_window_configs(const Quota& quota, size_t pool_index);
 std::vector<std::string> pool_models(const Quota& quota, size_t pool_index);
 bool parse_antigravity_trajectories(const std::string& body, double observed_at,
                                   std::vector<Session>& sessions);
+/// GetCascadeTrajectorySteps 的已用 tokens：每步 metadata.modelUsage 的
+/// inputTokens/outputTokens/cacheReadTokens 加总。proto3 JSON 的 int64 是字符串，两种都认；
+/// outputTokens 已含 thinking/response 两档不叠加；inputTokens 不含 cacheRead。
+/// 同一 messageId 只记一次。body 不是 steps 响应返回 false；steps 里没有 modelUsage
+/// 时 out 清零并返回 true。只读数值字段，不碰步骤正文。
+bool parse_antigravity_step_usage(const std::string& body, UsageParts& out);
 
 struct QuotaRow {
     std::string gid;                 // pool:<池> / fam:<基模型> / cfg:<原文 label>
@@ -120,12 +128,19 @@ struct GoogleDesktopPlatformResult {
     std::string quota_json;
     std::string summary_json;
     std::string antigravity_error;
+    struct TrajectorySteps {
+        std::string id;     // cascadeId
+        std::string body;   // GetCascadeTrajectorySteps 的原始 JSON，只在内存里解析
+        double seen_at = 0;
+    };
+    std::vector<TrajectorySteps> trajectory_steps;
 };
 
 GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
                                                    const std::string& cached_endpoint,
                                                    double quota_refresh_after,
-                                                   double gemini_usage_refresh_after);
+                                                   double gemini_usage_refresh_after,
+                                                   const std::vector<std::string>& trajectory_ids);
 /// 读 Gemini 用量页时会 AXPress 它的「设置…」：那 1–2 秒里 Gemini 被激活成前台 App。
 /// 面板的「失焦自动收」认这段是自家流程，不是用户切走了。
 bool google_desktop_auto_refresh_active();

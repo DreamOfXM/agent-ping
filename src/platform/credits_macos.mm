@@ -2,6 +2,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 
 #include "platform/credits.h"
+#include <unistd.h>
 
 // 千问办公「积分余额」的 AX 读取（动机见 credits.h 头注释）。
 // Electron 的无障碍树默认不建：每次都置 AXManualAccessibility——App 已带树时是幂等空操作，
@@ -93,6 +94,265 @@ bool ap_ax_texts(const char* proc_name, const char* bundle_id, char* out, int ou
             }
             if (wins) CFRelease(wins);
         }
+        CFRelease(ax);
+        return any;
+    }
+}
+
+namespace {
+
+NSRunningApplication* FindWorkBuddy() {
+    NSRunningApplication* app =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.tencent.workbuddy.mac"].firstObject;
+    if (!app) {
+        for (NSRunningApplication* ra in [[NSWorkspace sharedWorkspace] runningApplications])
+            if ([ra.localizedName isEqualToString:@"WorkBuddy"]) { app = ra; break; }
+    }
+    return app;
+}
+
+/// 与 ap_ax_texts 同口径收文本：每窗 400 条/3 扇窗、总节点 4096、深度 48。
+bool CollectTexts(AXUIElementRef ax, NSMutableArray<NSString*>* texts, int max_texts) {
+    CFTypeRef wins = nullptr;
+    if (AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute, (CFTypeRef*)&wins) != kAXErrorSuccess ||
+        !wins) return false;
+    int budget = max_texts > 0 && max_texts <= 512 ? max_texts : 512;
+    int nodes_left = kMaxNodes;
+    int windows = 0;
+    for (id w in (__bridge NSArray*)wins) {
+        if (windows >= 3 || budget <= 0 || nodes_left <= 0) break;
+        WalkTexts((__bridge AXUIElementRef)w, texts, &budget, &nodes_left, 0);
+        windows++;
+    }
+    CFRelease(wins);
+    return texts.count > 0;
+}
+
+bool HasPoints(NSArray<NSString*>* texts) {
+    for (NSString* s in texts)
+        if ([s containsString:@"积分余额"]) return true;
+    return false;
+}
+
+// 子树特征位：1＝含 AXImage，2＝含 AXGroup。账号按钮的子树里有头像图又有分组；
+// 聊天输入框的模型选择器「Select model: …」弹出按钮也带图（AXImage+AXPopUpButton+
+// AXStaticText，无 AXGroup，21:31 实测），只认「图 + 组」才能把两者分开。
+int SubtreeKinds(AXUIElementRef el, int* nodes_left, int depth) {
+    if (!el || *nodes_left <= 0 || depth > kMaxDepth) return 0;
+    (*nodes_left)--;
+    CFTypeRef kids = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, (CFTypeRef*)&kids) != kAXErrorSuccess || !kids)
+        return 0;
+    int flags = 0;
+    for (id k in (__bridge NSArray*)kids) {
+        if (*nodes_left <= 0) break;
+        AXUIElementRef kid = (__bridge AXUIElementRef)k;
+        CFTypeRef role = nullptr;
+        if (AXUIElementCopyAttributeValue(kid, kAXRoleAttribute, (CFTypeRef*)&role) == kAXErrorSuccess) {
+            NSString* r = (__bridge NSString*)role;
+            if ([r isEqualToString:@"AXImage"]) flags |= 1;
+            else if ([r isEqualToString:@"AXGroup"]) flags |= 2;
+            if (role) CFRelease(role);
+        }
+        if (flags != 3) flags |= SubtreeKinds(kid, nodes_left, depth + 1);
+        if (flags == 3) break;
+    }
+    CFRelease(kids);
+    return flags;
+}
+
+/// 找账号头像按钮：实测 WorkBuddy 5.13.2 里它的子树＝AXGroup×2+AXImage+AXPopUpButton+
+/// AXStaticText；模型选择器也带图但没有 AXGroup。收集最多 2 个命中：>1 个视为有歧义
+/// 不按（宁缺勿错）。
+void FindAccountPopups(AXUIElementRef el, AXUIElementRef out[2], int* count, int* nodes_left,
+                       int* popups_left, int depth) {
+    if (!el || *count >= 2 || *nodes_left <= 0 || depth > kMaxDepth) return;
+    (*nodes_left)--;
+    CFTypeRef kids = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, (CFTypeRef*)&kids) != kAXErrorSuccess || !kids)
+        return;
+    for (id k in (__bridge NSArray*)kids) {
+        if (*count >= 2 || *nodes_left <= 0) break;
+        AXUIElementRef kid = (__bridge AXUIElementRef)k;
+        CFTypeRef role = nullptr;
+        bool is_popup = false;
+        if (AXUIElementCopyAttributeValue(kid, kAXRoleAttribute, (CFTypeRef*)&role) == kAXErrorSuccess) {
+            is_popup = [(__bridge NSString*)role isEqualToString:@"AXPopUpButton"];
+            if (role) CFRelease(role);
+        }
+        if (is_popup) {
+            if (*popups_left <= 0) break;
+            (*popups_left)--;
+            int kind_budget = 128;
+            if ((SubtreeKinds(kid, &kind_budget, 0) & 3) == 3) {
+                out[(*count)++] = (AXUIElementRef)CFRetain(kid);
+                continue;
+            }
+        }
+        FindAccountPopups(kid, out, count, nodes_left, popups_left, depth + 1);
+    }
+    CFRelease(kids);
+}
+
+AXUIElementRef CopyAccountPopup(AXUIElementRef ax) {
+    int nodes_left = kMaxNodes;
+    AXUIElementRef hits[2] = {nullptr, nullptr};
+    int count = 0;
+    CFTypeRef wins = nullptr;
+    if (AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute, (CFTypeRef*)&wins) == kAXErrorSuccess && wins) {
+        int windows = 0;
+        for (id w in (__bridge NSArray*)wins) {
+            if (windows >= 3 || nodes_left <= 0 || count > 0) break;
+            int popups_left = 64;
+            FindAccountPopups((__bridge AXUIElementRef)w, hits, &count, &nodes_left, &popups_left, 0);
+            windows++;
+        }
+        CFRelease(wins);
+    }
+    if (count > 1) {
+        for (int i = 0; i < count; i++)
+            if (hits[i]) CFRelease(hits[i]);
+        return nullptr;
+    }
+    return hits[0];
+}
+
+/// 实时前台 pid（NSWorkspace.frontmostApplication 在扫描线程上是旧缓存，见
+/// google_desktop_macos.mm 的同名注释）。取不到返回 0。
+pid_t FrontPid() {
+    pid_t pid = 0;
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    if (!sys) return 0;
+    CFTypeRef fapp = nullptr;
+    if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &fapp) == kAXErrorSuccess && fapp) {
+        if (AXUIElementGetPid((AXUIElementRef)fapp, &pid) != kAXErrorSuccess) pid = 0;
+        CFRelease(fapp);
+    }
+    CFRelease(sys);
+    return pid;
+}
+
+}  // namespace
+
+bool ap_ax_workbuddy_points(bool allow_open, bool* opened, char* out, int outlen,
+                            int max_texts) {
+    @autoreleasepool {
+        if (opened) *opened = false;
+        if (out && outlen > 0) out[0] = 0;
+        if (!AXIsProcessTrusted()) return false;
+        NSRunningApplication* app = FindWorkBuddy();
+        if (!app) return false;
+        const pid_t pid = app.processIdentifier;
+        AXUIElementRef ax = AXUIElementCreateApplication(pid);
+        if (!ax) return false;
+        AXUIElementSetAttributeValue(ax, (__bridge CFStringRef)@"AXManualAccessibility", kCFBooleanTrue);
+
+        NSMutableArray<NSString*>* draft = [NSMutableArray array];
+        CollectTexts(ax, draft, max_texts);
+        bool has_points = HasPoints(draft);
+        bool touched = false;
+        NSArray<NSString*>* chosen = draft;
+
+        if (!has_points && allow_open) {
+            pid_t front_pid = FrontPid();
+            NSRunningApplication* front =
+                front_pid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:front_pid] : nil;
+            if (!front) {
+                // AX 的 focused application 偶尔给 0（21:30 实测一次）；退回 NSWorkspace。
+                front = NSWorkspace.sharedWorkspace.frontmostApplication;
+                front_pid = front ? front.processIdentifier : 0;
+            }
+            const bool wb_front = front_pid == pid ||
+                (front && [[front bundleIdentifier] isEqualToString:@"com.tencent.workbuddy.mac"]);
+            // 守卫：系统空闲 ≥2 秒才动手（用户正在打字时别把菜单弹出来抢键盘）；
+            // WorkBuddy 在前台也不碰——用户自己开着它时菜单可能正被别人用。
+            if (front && !wb_front &&
+                CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,
+                                                       kCGAnyInputEventType) >= 2.0) {
+                AXUIElementRef button = CopyAccountPopup(ax);
+                if (button) {
+                    const bool pressed = AXUIElementPerformAction(button, CFSTR("AXPress")) == kAXErrorSuccess;
+                    CFRelease(button);
+                    if (pressed) {
+                        touched = true;
+                        // 等菜单长出来（实测 <0.5s；最多 10×150ms）。
+                        for (int t = 0; t < 10 && !has_points; t++) {
+                            usleep(150000);
+                            [draft removeAllObjects];
+                            CollectTexts(ax, draft, max_texts);
+                            has_points = HasPoints(draft);
+                        }
+                        // 菜单开着的这份快照就是要给调用方的读数（关掉后文本就没了）。
+                        chosen = [NSArray arrayWithArray:draft];
+                        // 关掉自己开的菜单：再按一次，扫文本确认「积分余额」消失；最多 3 次。
+                        bool closed = false;
+                        for (int k = 0; k < 3 && !closed; k++) {
+                            AXUIElementRef again = CopyAccountPopup(ax);
+                            if (!again) break;
+                            AXUIElementPerformAction(again, CFSTR("AXPress"));
+                            CFRelease(again);
+                            for (int t = 0; t < 4; t++) {
+                                usleep(120000);
+                                NSMutableArray<NSString*>* check = [NSMutableArray array];
+                                CollectTexts(ax, check, max_texts);
+                                if (!HasPoints(check)) { closed = true; break; }
+                            }
+                        }
+                        // 还前台：AXPress 可能把 WorkBuddy 顶成前台；只有此刻前台仍是
+                        // WorkBuddy、原来那家还活着时才还（用户自己切走了就别再抢回来）。
+                        const pid_t now_pid = FrontPid();
+                        if (now_pid == pid && !front.terminated) {
+                            NSURL* url = front.bundleURL;
+                            if (url) {
+                                NSWorkspaceOpenConfiguration* cfg = [NSWorkspaceOpenConfiguration configuration];
+                                cfg.activates = YES;
+                                cfg.createsNewApplicationInstance = NO;
+                                cfg.addsToRecentItems = NO;
+                                cfg.promptsUserIfNeeded = NO;
+                                [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:cfg
+                                                                   completionHandler:^(NSRunningApplication* a, NSError* e) {
+                                                                       (void)a; (void)e;
+                                                                   }];
+                                usleep(300000);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        NSMutableString* joined = [NSMutableString string];
+        auto append_all = [&](NSArray<NSString*>* list) {
+            [joined setString:@""];
+            for (NSString* s in list) {
+                if (joined.length) [joined appendString:@"|"];
+                [joined appendString:s];
+            }
+        };
+        append_all(chosen);
+        bool any = false;
+        if (joined.length > 0 && out && outlen > 1) {
+            if (joined.length > (NSUInteger)(outlen - 1)) {
+                // 整窗文字超过调用方缓冲时，只留调用方要挑的那几格（积分余额/套餐 及其
+                // 后一格），别让截断把菜单读数切掉。
+                NSMutableArray<NSString*>* keep = [NSMutableArray array];
+                for (NSUInteger i = 0; i < chosen.count; i++) {
+                    NSString* s = chosen[i];
+                    if ([s containsString:@"积分余额"] || [s isEqualToString:@"套餐"]) {
+                        [keep addObject:s];
+                        if (i + 1 < chosen.count) [keep addObject:chosen[i + 1]];
+                    }
+                }
+                append_all(keep);
+            }
+            const char* utf8 = joined.UTF8String;
+            if (utf8) {
+                strncpy(out, utf8, (size_t)outlen - 1);
+                out[outlen - 1] = 0;
+                any = true;
+            }
+        }
+        if (opened) *opened = touched;
         CFRelease(ax);
         return any;
     }

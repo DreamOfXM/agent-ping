@@ -1133,6 +1133,11 @@ static const Key kStr[] = {
                         "総使用量", "총 사용량"}},
     {"r_consumed",     {"消耗 %s Credits", "Consumed %s Credits", "Verbraucht %s Credits",
                         "Consumati %s Credits", "消費 %s Credits", "소비 %s Credits"}},
+    // 会话行/在跑卡上的用量是「已用」，每段带前缀，和右边胶囊的「剩余 / 余额」分得开。
+    {"r_used_tokens",  {"已用 %s tokens", "Used %s tokens", "Genutzt %s tokens",
+                        "Usati %s tokens", "使用済み %s tokens", "사용 %s tokens"}},
+    {"r_used_credits", {"已用 %s Credits", "Used %s Credits", "Genutzt %s Credits",
+                        "Usati %s Credits", "使用済み %s Credits", "사용 %s Credits"}},
     {"r_tool_sessions",{"查看此工具的会话", "View this tool’s sessions", "Sitzungen dieses Tools",
                         "Sessioni di questo strumento", "このツールのセッション", "이 도구의 세션"}},
     {"r_activity",     {"用量分布", "Usage activity", "Nutzungsverlauf",
@@ -9386,7 +9391,9 @@ int main(int argc, char** argv) {
     const float kTileY = 50.0f, kTileGap = 440.0f;
     g_budgetH = 850.0f;
     g_probe_round = true;   // 从这一行起，合成点击只许走假落点，见 g_probe_round 的声明
-    for (int i = 0; i < 400 && g_seq.load() == 0; i++) usleep(50000);
+    // 至少两轮扫描再拍：Antigravity 的已用 tokens 要第二轮才随 steps 取回，
+    // 真实 App 里也就是启动后 3 秒的事。
+    for (int i = 0; i < 400 && g_seq.load() < 2; i++) usleep(50000);
     for (int pass = 0; pass < 3; pass++) {
         glClearColor(0, 0, 0, 1);   // 探针窗口不透明：底色清成纯黑，卡框边缘才量得准
         glClear(GL_COLOR_BUFFER_BIT);
