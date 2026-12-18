@@ -1,5 +1,6 @@
 #if defined(__APPLE__) && !defined(AP_GOOGLE_DESKTOP_PURE_PROBE)
 #import <Cocoa/Cocoa.h>
+#import <ApplicationServices/ApplicationServices.h>
 
 #include "google_desktop.h"
 #include <algorithm>
@@ -405,13 +406,436 @@ bool finish_request(std::future<RequestResult>& pending, std::string& body, doub
     } catch (...) { return false; }
 }
 
+// ---- Gemini 桌面 App「设置→用量限额」的 Accessibility 读取 ----
+// 只碰设置窗（含 settings_search_field 标记的那扇窗），绝不遍历主窗口：主窗口里是聊天。
+// 流程：没有设置窗时按菜单项的命令字符（"设置…" 的 ⌘,）触发打开 → 在边栏里按各语言
+// 页名找到「用量限额」那一项、对它的 AXRow 设 AXSelected 切页 → 只收 AXStaticText →
+// 自己打开的窗读完后关掉。Gemini 在前台时不动它的窗口（busy，稍后重试）。
+
+struct GeminiUsageAx {
+    bool attempted = false;
+    bool ok = false;
+    bool busy = false;
+    double seen_at = 0;
+    std::string text;
+};
+
+NSString* ax_copy_string(AXUIElementRef el, CFStringRef attr) {
+    CFTypeRef value = nullptr;
+    NSString* out = nil;
+    if (el && AXUIElementCopyAttributeValue(el, attr, &value) == kAXErrorSuccess && value) {
+        if (CFGetTypeID(value) == CFStringGetTypeID()) out = [(__bridge NSString*)value copy];
+        CFRelease(value);
+    }
+    return out;
+}
+
+bool ax_contains_identifier(AXUIElementRef el, NSString* identifier, int depth, int& nodes) {
+    if (!el || depth > 24 || nodes >= 4000) return false;
+    ++nodes;
+    if ([ax_copy_string(el, (__bridge CFStringRef)@"AXIdentifier") isEqualToString:identifier])
+        return true;
+    CFTypeRef kids = nullptr;
+    bool found = false;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        for (id child in (__bridge NSArray*)kids) {
+            if ((found = ax_contains_identifier((__bridge AXUIElementRef)child, identifier,
+                                                depth + 1, nodes))) break;
+        }
+        CFRelease(kids);
+    }
+    return found;
+}
+
+AXUIElementRef ax_copy_settings_window(AXUIElementRef app) {
+    CFTypeRef wins = nullptr;
+    AXUIElementRef found = nullptr;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &wins) == kAXErrorSuccess && wins) {
+        for (id w in (__bridge NSArray*)wins) {
+            AXUIElementRef win = (__bridge AXUIElementRef)w;
+            NSString* title = ax_copy_string(win, kAXTitleAttribute);
+            if ([title hasPrefix:@"Gemini - "] || [title hasPrefix:@"Gemini – "]) continue;
+            int nodes = 0;
+            if (ax_contains_identifier(win, @"settings_search_field", 0, nodes)) {
+                found = (AXUIElementRef)CFRetain(win);
+                break;
+            }
+        }
+        CFRelease(wins);
+    }
+    return found;
+}
+
+AXUIElementRef ax_copy_labeled(AXUIElementRef el, NSArray<NSString*>* labels, int depth, int& nodes) {
+    if (!el || depth > 24 || nodes >= 20000) return nullptr;
+    ++nodes;
+    CFStringRef attrs[4] = {kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                            kAXHelpAttribute};
+    for (int i = 0; i < 4; ++i) {
+        NSString* value = ax_copy_string(el, attrs[i]);
+        if (value && [labels containsObject:value]) return (AXUIElementRef)CFRetain(el);
+    }
+    CFTypeRef kids = nullptr;
+    AXUIElementRef found = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        for (id child in (__bridge NSArray*)kids) {
+            found = ax_copy_labeled((__bridge AXUIElementRef)child, labels, depth + 1, nodes);
+            if (found) break;
+        }
+        CFRelease(kids);
+    }
+    return found;
+}
+
+AXUIElementRef ax_copy_row_ancestor(AXUIElementRef el) {
+    AXUIElementRef cur = el ? (AXUIElementRef)CFRetain(el) : nullptr;
+    for (int up = 0; cur && up < 6; ++up) {
+        NSString* role = ax_copy_string(cur, kAXRoleAttribute);
+        if ([role isEqualToString:@"AXRow"]) return cur;
+        CFTypeRef parent = nullptr;
+        AXUIElementRef next = nullptr;
+        if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parent) == kAXErrorSuccess && parent) {
+            next = (AXUIElementRef)parent;
+            if (CFEqual(next, cur)) { CFRelease(parent); next = nullptr; }
+        }
+        CFRelease(cur);
+        cur = next;
+    }
+    if (cur) CFRelease(cur);
+    return nullptr;
+}
+
+NSString* ax_row_label(AXUIElementRef el, int depth, int& nodes) {
+    if (!el || depth > 8 || nodes >= 200) return nil;
+    ++nodes;
+    NSString* role = ax_copy_string(el, kAXRoleAttribute);
+    if ([role isEqualToString:@"AXUnknown"] || [role isEqualToString:@"AXStaticText"]) {
+        NSString* value = ax_copy_string(el, kAXValueAttribute);
+        if (value.length && value.length <= 64) return value;
+    }
+    CFTypeRef kids = nullptr;
+    NSString* found = nil;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        for (id child in (__bridge NSArray*)kids) {
+            found = ax_row_label((__bridge AXUIElementRef)child, depth + 1, nodes);
+            if (found) break;
+        }
+        CFRelease(kids);
+    }
+    return found;
+}
+
+AXUIElementRef ax_copy_selected_row(AXUIElementRef el, int depth, int& nodes) {
+    if (!el || depth > 30 || nodes >= 6000) return nullptr;
+    ++nodes;
+    NSString* role = ax_copy_string(el, kAXRoleAttribute);
+    if ([role isEqualToString:@"AXOutline"]) {
+        CFTypeRef rows = nullptr;
+        AXUIElementRef picked = nullptr;
+        if (AXUIElementCopyAttributeValue(el, kAXSelectedRowsAttribute, &rows) == kAXErrorSuccess && rows) {
+            NSArray* arr = (__bridge NSArray*)rows;
+            if (arr.count > 0) picked = (AXUIElementRef)CFRetain((__bridge AXUIElementRef)arr[0]);
+            CFRelease(rows);
+        }
+        if (picked) return picked;
+    } else if ([role isEqualToString:@"AXRow"]) {
+        CFTypeRef selected = nullptr;
+        bool on = false;
+        if (AXUIElementCopyAttributeValue(el, kAXSelectedAttribute, &selected) == kAXErrorSuccess && selected) {
+            on = CFGetTypeID(selected) == CFBooleanGetTypeID() &&
+                 CFBooleanGetValue((CFBooleanRef)selected);
+            CFRelease(selected);
+        }
+        return on ? (AXUIElementRef)CFRetain(el) : nullptr;
+    }
+    CFTypeRef kids = nullptr;
+    AXUIElementRef found = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        for (id child in (__bridge NSArray*)kids) {
+            found = ax_copy_selected_row((__bridge AXUIElementRef)child, depth + 1, nodes);
+            if (found) break;
+        }
+        CFRelease(kids);
+    }
+    return found;
+}
+
+AXUIElementRef ax_copy_other_row(AXUIElementRef el, NSArray<NSString*>* skip, int depth, int& nodes) {
+    if (!el || depth > 30 || nodes >= 6000) return nullptr;
+    ++nodes;
+    NSString* role = ax_copy_string(el, kAXRoleAttribute);
+    if ([role isEqualToString:@"AXRow"]) {
+        int label_nodes = 0;
+        NSString* label = ax_row_label(el, 0, label_nodes);
+        if (label.length && ![skip containsObject:label]) return (AXUIElementRef)CFRetain(el);
+        return nullptr;
+    }
+    CFTypeRef kids = nullptr;
+    AXUIElementRef found = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        for (id child in (__bridge NSArray*)kids) {
+            found = ax_copy_other_row((__bridge AXUIElementRef)child, skip, depth + 1, nodes);
+            if (found) break;
+        }
+        CFRelease(kids);
+    }
+    return found;
+}
+
+void ax_collect_usage_texts(AXUIElementRef el, NSMutableArray<NSString*>* out, int depth,
+                            int& nodes, int& budget) {
+    if (!el || depth > 40 || nodes >= 8000 || budget <= 0) return;
+    ++nodes;
+    NSString* role = ax_copy_string(el, kAXRoleAttribute);
+    if ([role isEqualToString:@"AXStaticText"]) {
+        NSString* value = ax_copy_string(el, kAXValueAttribute);
+        if (value.length && value.length <= 240) {
+            [out addObject:value];
+            --budget;
+        }
+        return;
+    }
+    CFTypeRef kids = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        for (id child in (__bridge NSArray*)kids) {
+            if (nodes >= 8000 || budget <= 0) break;
+            ax_collect_usage_texts((__bridge AXUIElementRef)child, out, depth + 1, nodes, budget);
+        }
+        CFRelease(kids);
+    }
+}
+
+AXUIElementRef ax_copy_menu_item(AXUIElementRef el, NSString* cmd, int depth, int& nodes) {
+    if (!el || depth > 8 || nodes >= 6000) return nullptr;
+    ++nodes;
+    NSString* role = ax_copy_string(el, kAXRoleAttribute);
+    if ([role isEqualToString:@"AXMenuItem"]) {
+        if ([ax_copy_string(el, kAXMenuItemCmdCharAttribute) isEqualToString:cmd])
+            return (AXUIElementRef)CFRetain(el);
+        return nullptr;
+    }
+    CFTypeRef kids = nullptr;
+    AXUIElementRef found = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        for (id child in (__bridge NSArray*)kids) {
+            found = ax_copy_menu_item((__bridge AXUIElementRef)child, cmd, depth + 1, nodes);
+            if (found) break;
+        }
+        CFRelease(kids);
+    }
+    return found;
+}
+
+bool ax_press_settings_menu(AXUIElementRef app) {
+    CFTypeRef bar = nullptr;
+    bool pressed = false;
+    if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &bar) == kAXErrorSuccess && bar) {
+        int nodes = 0;
+        AXUIElementRef item = ax_copy_menu_item((AXUIElementRef)bar, @",", 0, nodes);
+        CFRelease(bar);
+        if (item) {
+            pressed = AXUIElementPerformAction(item, kAXPressAction) == kAXErrorSuccess;
+            CFRelease(item);
+        }
+    }
+    return pressed;
+}
+
+void ax_close_window(AXUIElementRef win) {
+    CFTypeRef button = nullptr;
+    if (AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute, &button) == kAXErrorSuccess && button) {
+        AXUIElementPerformAction((AXUIElementRef)button, kAXPressAction);
+        CFRelease(button);
+    }
+}
+
+// 收集并判定这一页读没读全：expect_fresh 时等到「更新时间：刚刚」且两窗都在（给页面
+// 渲染留 0.35s，最多 2.7s）；否则拿到能解析的文本就收。
+bool ax_usage_reading(AXUIElementRef win, bool expect_fresh, double started_at, std::string& out_text) {
+    std::string best;
+    bool got = false;
+    for (;;) {
+        const double now = wall_time();
+        @autoreleasepool {
+            NSMutableArray<NSString*>* texts = [NSMutableArray array];
+            int nodes = 0, budget = 160;
+            ax_collect_usage_texts(win, texts, 0, nodes, budget);
+            std::vector<std::string> lines;
+            lines.reserve(texts.count);
+            for (NSString* s in texts) {
+                const char* utf8 = s.UTF8String;
+                if (utf8) lines.emplace_back(utf8);
+            }
+            ap::GeminiUsageReading reading;
+            if (ap::parse_gemini_usage_text(lines, now, reading) && reading.ok) {
+                best.clear();
+                for (const std::string& line : lines) {
+                    if (!best.empty()) best += '\n';
+                    best += line;
+                }
+                got = true;
+                if (!expect_fresh) {
+                    out_text = best;
+                    return true;
+                }
+                const double elapsed = now - started_at;
+                const bool fresh = reading.age_known && reading.age_seconds <= 0;
+                if (fresh && reading.five_known && reading.week_known && elapsed >= 0.35) {
+                    out_text = best;
+                    return true;
+                }
+                if (elapsed >= 1.2) {
+                    out_text = best;
+                    return true;
+                }
+            }
+        }
+        if (now - started_at >= (expect_fresh ? 2.7 : 1.3)) break;
+        usleep(110000);
+    }
+    if (got) {
+        out_text = best;
+        return true;
+    }
+    return false;
+}
+
+GeminiUsageAx read_gemini_usage(int pid, bool due) {
+    GeminiUsageAx result;
+    if (pid <= 0 || !AXIsProcessTrusted()) return result;
+    NSRunningApplication* front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    const bool gemini_front =
+        front && [[front bundleIdentifier] isEqualToString:@"com.google.GeminiMacOS"];
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return result;
+    struct Release {
+        AXUIElementRef ref;
+        ~Release() { if (ref) CFRelease(ref); }
+    } app_guard{app}, win_guard{nullptr};
+    NSMutableArray<NSString*>* labels = [NSMutableArray array];
+    for (const std::string& label : ap::gemini_usage_page_labels())
+        [labels addObject:@(label.c_str())];
+
+    AXUIElementRef win = ax_copy_settings_window(app);
+    win_guard.ref = win;
+    bool opened = false;
+    bool switched = false;
+    NSString* restore_label = nil;
+    bool on_usage = false;
+    if (win) {
+        NSString* title = ax_copy_string(win, kAXTitleAttribute);
+        on_usage = title && [labels containsObject:title];
+        if (!on_usage && (!due || gemini_front)) {
+            if (due && gemini_front) result.busy = true;
+            return result;
+        }
+        result.attempted = true;
+    } else {
+        if (!due) return result;
+        if (gemini_front) {
+            result.busy = true;
+            return result;
+        }
+        if (!ax_press_settings_menu(app)) return result;
+        opened = true;
+        for (int wait = 0; wait < 25 && !win; ++wait) {
+            usleep(80000);
+            win = ax_copy_settings_window(app);
+        }
+        if (!win) {
+            result.attempted = true;
+            return result;
+        }
+        win_guard.ref = win;
+        result.attempted = true;
+        NSString* title = ax_copy_string(win, kAXTitleAttribute);
+        on_usage = title && [labels containsObject:title];
+    }
+    if (!on_usage) {
+        int nodes = 0;
+        if (!opened) {
+            AXUIElementRef selected = ax_copy_selected_row(win, 0, nodes);
+            if (selected) {
+                int label_nodes = 0;
+                restore_label = ax_row_label(selected, 0, label_nodes);
+                CFRelease(selected);
+            }
+        }
+        AXUIElementRef item = ax_copy_labeled(win, labels, 0, nodes);
+        AXUIElementRef row = ax_copy_row_ancestor(item);
+        if (item) CFRelease(item);
+        if (!row) {
+            if (opened) ax_close_window(win);
+            return result;
+        }
+        AXUIElementSetAttributeValue(row, kAXSelectedAttribute, kCFBooleanTrue);
+        CFRelease(row);
+        switched = true;
+        bool ready = false;
+        for (int wait = 0; wait < 20 && !ready; ++wait) {
+            usleep(60000);
+            NSString* title = ax_copy_string(win, kAXTitleAttribute);
+            ready = title && [labels containsObject:title];
+        }
+        if (!ready) {
+            if (opened) ax_close_window(win);
+            return result;
+        }
+    } else if (due && !gemini_front) {
+        // 已经停在用量页：切走再切回，让 App 自己「重进这一页」触发刷新。
+        int nodes = 0;
+        AXUIElementRef other = ax_copy_other_row(win, labels, 0, nodes);
+        if (other) {
+            AXUIElementSetAttributeValue(other, kAXSelectedAttribute, kCFBooleanTrue);
+            CFRelease(other);
+            result.attempted = true;
+            usleep(200000);
+            AXUIElementRef item = ax_copy_labeled(win, labels, 0, nodes);
+            AXUIElementRef row = ax_copy_row_ancestor(item);
+            if (item) CFRelease(item);
+            if (row) {
+                AXUIElementSetAttributeValue(row, kAXSelectedAttribute, kCFBooleanTrue);
+                CFRelease(row);
+                switched = true;
+            }
+        }
+    }
+    usleep(150000);
+    std::string text;
+    if (ax_usage_reading(win, opened || switched, wall_time(), text)) {
+        result.ok = true;
+        result.seen_at = wall_time();
+        result.text = std::move(text);
+    }
+    if (opened) {
+        ax_close_window(win);
+        for (int wait = 0; wait < 15; ++wait) {
+            usleep(60000);
+            AXUIElementRef check = ax_copy_settings_window(app);
+            if (!check) break;
+            CFRelease(check);
+        }
+    } else if (switched && restore_label.length) {
+        int nodes = 0;
+        AXUIElementRef item = ax_copy_labeled(win, @[restore_label], 0, nodes);
+        AXUIElementRef row = ax_copy_row_ancestor(item);
+        if (item) CFRelease(item);
+        if (row) {
+            AXUIElementSetAttributeValue(row, kAXSelectedAttribute, kCFBooleanTrue);
+            CFRelease(row);
+        }
+    }
+    return result;
+}
+
 }
 
 namespace ap {
 
 GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
                                                    const std::string& cached_endpoint,
-                                                   double quota_refresh_after) {
+                                                   double quota_refresh_after,
+                                                   double gemini_usage_refresh_after) {
     @autoreleasepool {
         GoogleDesktopPlatformResult out;
         NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
@@ -423,6 +847,15 @@ GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
             out.gemini_pid = app.processIdentifier;
             if (app.launchDate) out.gemini_launched_at = app.launchDate.timeIntervalSince1970;
             break;
+        }
+        if (out.gemini_running && out.gemini_pid > 0) {
+            GeminiUsageAx usage = read_gemini_usage(out.gemini_pid,
+                                                    wall_time() >= gemini_usage_refresh_after);
+            out.gemini_usage_attempted = usage.attempted;
+            out.gemini_usage_ok = usage.ok;
+            out.gemini_usage_busy = usage.busy;
+            out.gemini_usage_seen_at = usage.seen_at;
+            out.gemini_usage_text = std::move(usage.text);
         }
         out.antigravity_available = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Antigravity.app"];
         bool source = false;

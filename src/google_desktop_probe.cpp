@@ -1,12 +1,15 @@
 #include "google_desktop.h"
 #include "jsonl.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <chrono>
+#include <ctime>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -440,6 +443,156 @@ void gemini_tests() {
               std::string(count) + " modes over quota",e),"invalid Gemini count not percentage");
 }
 
+double local_time(int year, int month, int day, int hour, int minute) {
+    struct tm t{};
+    t.tm_year = year - 1900;
+    t.tm_mon = month - 1;
+    t.tm_mday = day;
+    t.tm_hour = hour;
+    t.tm_min = minute;
+    t.tm_sec = 0;
+    t.tm_isdst = -1;
+    return static_cast<double>(mktime(&t));
+}
+
+void gemini_usage_tests() {
+    const double now = local_time(2026, 12, 18, 17, 5);
+    ap::GeminiUsageReading r;
+    const std::vector<std::string> labels = ap::gemini_usage_page_labels();
+    check(labels.size() == 8, "eight usage page labels");
+    check(std::find(labels.begin(), labels.end(), "用量限额") != labels.end() &&
+          std::find(labels.begin(), labels.end(), "Usage limits") != labels.end(),
+          "page labels include zh_CN and en");
+
+    // 实测 zh_CN 页面（AXStaticText 顺序）
+    check(ap::parse_gemini_usage_text({
+        "了解详情", "更新时间：刚刚", "当前用量", "已使用 0%", "重置时间：20:32",
+        "每周限额", "已使用 4%", "重置时间：12月24日20:32", "使用 AI 点数",
+        "剩余点数：0", "高级设置", "自动选择模型"}, now, r) && r.ok,
+        "zh_CN usage page parsed");
+    check(r.five_known && near(r.five_used, 0) &&
+          near(r.five_resets_at, local_time(2026, 12, 18, 20, 32)),
+          "zh_CN current window with same-day reset");
+    check(r.week_known && near(r.week_used, 0.04) &&
+          near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)),
+          "zh_CN weekly window with dated reset");
+    check(r.points_known && near(r.points, 0) && r.age_known && near(r.age_seconds, 0),
+          "zh_CN points and just-now stamp");
+
+    check(ap::parse_gemini_usage_text({
+        "Updated 2 min ago", "0% used", "Resets at 8:32 PM", "4% used",
+        "Resets Dec 24 at 8:32 PM", "0 credits remaining"}, now, r) && r.ok,
+        "en usage page parsed");
+    check(r.age_known && near(r.age_seconds, 120) && r.five_known && near(r.five_used, 0) &&
+          near(r.five_resets_at, local_time(2026, 12, 18, 20, 32)) &&
+          r.week_known && near(r.week_used, 0.04) &&
+          near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)) &&
+          r.points_known && near(r.points, 0),
+          "en twelve-hour resets and minute-old stamp");
+
+    check(ap::parse_gemini_usage_text({
+        "Gerade eben aktualisiert", "0\xC2\xA0% verwendet", "Wird um 20:32 zurückgesetzt",
+        "4\xC2\xA0% verwendet", "Wird am 24. Dez. um 20:32 zurückgesetzt",
+        "0\xC2\xA0verbleibende Guthabenpunkte"}, now, r) && r.ok &&
+        r.five_known && near(r.five_used, 0) &&
+        near(r.five_resets_at, local_time(2026, 12, 18, 20, 32)) &&
+        r.week_known && near(r.week_used, 0.04) &&
+        near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)) &&
+        r.points_known && near(r.points, 0),
+        "de NBSP templates and month abbreviation");
+
+    check(ap::parse_gemini_usage_text({
+        "更新: たった今", "0% を使用済み", "20:32にリセット", "4% を使用済み",
+        "12月24日20:32にリセットされます", "残りのクレジット: 0"}, now, r) && r.ok &&
+        r.five_known && near(r.five_resets_at, local_time(2026, 12, 18, 20, 32)) &&
+        r.week_known && near(r.week_used, 0.04) &&
+        near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)) &&
+        r.points_known && near(r.points, 0), "ja templates");
+
+    check(ap::parse_gemini_usage_text({
+        "방금 업데이트됨", "0% 사용됨", "20:32에 초기화", "4% 사용됨",
+        "12월 24일 20:32에 초기화", "0 크레딧 남음"}, now, r) && r.ok &&
+        r.five_known && near(r.five_resets_at, local_time(2026, 12, 18, 20, 32)) &&
+        r.week_known && near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)) &&
+        r.points_known && near(r.points, 0), "ko templates");
+
+    check(ap::parse_gemini_usage_text({
+        "剛剛更新", "使用了 0%", "將於20:32重設", "使用了 4%",
+        "於 12月24日20:32重設", "尚餘 0 點數"}, now, r) && r.ok &&
+        r.age_known && near(r.age_seconds, 0) &&
+        r.five_known && near(r.five_resets_at, local_time(2026, 12, 18, 20, 32)) &&
+        r.week_known && near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)) &&
+        r.points_known && near(r.points, 0), "zh_HK templates");
+
+    check(ap::parse_gemini_usage_text({
+        "更新時間：剛剛", "已使用 0%", "重設時間：20:32", "已使用 4%",
+        "重設時間：12月24日20:32", "剩餘點數：0"}, now, r) && r.ok &&
+        r.week_known && near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)) &&
+        r.points_known, "zh_TW templates");
+
+    check(ap::parse_gemini_usage_text({
+        "Dati appena aggiornati", "Quota utilizzata: 0%", "Si resetta alle ore 20:32",
+        "Quota utilizzata: 4%", "Si resetta il giorno 24 dic alle ore 20:32",
+        "0 crediti rimanenti"}, now, r) && r.ok &&
+        r.five_known && near(r.five_resets_at, local_time(2026, 12, 18, 20, 32)) &&
+        r.week_known && near(r.week_used, 0.04) &&
+        near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)) &&
+        r.points_known && near(r.points, 0), "it templates");
+
+    // 只有一个百分比时靠重置时刻分辨是哪一窗
+    check(ap::parse_gemini_usage_text({"已使用 4%", "重置时间：12月24日20:32"}, now, r) &&
+          r.ok && r.week_known && !r.five_known && near(r.week_used, 0.04) &&
+          near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)),
+          "single weekly reading by far reset");
+    check(ap::parse_gemini_usage_text({"已使用 10%", "重置时间：20:32"}, now, r) &&
+          r.ok && r.five_known && !r.week_known && near(r.five_used, 0.10) &&
+          near(r.five_resets_at, local_time(2026, 12, 18, 20, 32)),
+          "single five-hour reading");
+
+    // 跨午夜/跨年
+    const double midnight = local_time(2026, 12, 18, 0, 30);
+    check(ap::parse_gemini_usage_text({"更新时间：刚刚", "已使用 1%", "重置时间：00:10",
+                                       "已使用 2%", "重置时间：23:50"}, midnight, r) &&
+          r.ok && near(r.five_resets_at, local_time(2026, 12, 19, 0, 10)) &&
+          near(r.week_resets_at, local_time(2026, 12, 18, 23, 50)),
+          "after-midnight clock reset rolls to next day");
+    const double yearend = local_time(2026, 12, 31, 23, 30);
+    check(ap::parse_gemini_usage_text({"更新时间：刚刚", "已使用 0%", "重置时间：01:15",
+                                       "已使用 2%", "重置时间：1月2日20:00"}, yearend, r) &&
+          r.ok && near(r.five_resets_at, local_time(2027, 1, 1, 1, 15)) &&
+          near(r.week_resets_at, local_time(2027, 1, 2, 20, 0)),
+          "year rollover for dated reset");
+
+    // 旧快照：重置时刻相对快照时刻归位，已经过去的不挪进未来
+    const double stale_now = local_time(2026, 12, 26, 12, 0);
+    check(ap::parse_gemini_usage_text({"更新时间：1000 分钟前", "已使用 0%", "重置时间：21:30",
+                                       "已使用 4%", "重置时间：12月24日20:32"}, stale_now, r) &&
+          r.ok && r.age_known && near(r.age_seconds, 60000) &&
+          near(r.five_resets_at, local_time(2026, 12, 25, 21, 30)) &&
+          near(r.week_resets_at, local_time(2026, 12, 24, 20, 32)),
+          "stale snapshot resets stay anchored to snapshot time");
+
+    // 拒绝/边界
+    check(!ap::parse_gemini_usage_text({"你好", "已使用很多", "随便聊聊"}, now, r) && !r.ok,
+          "unrelated text is not a usage reading");
+    check(!ap::parse_gemini_usage_text({}, now, r) && !r.ok, "empty text rejected");
+    check(!ap::parse_gemini_usage_text({"已使用 120%"}, now, r) && !r.ok,
+          "out-of-range percent rejected");
+    check(ap::parse_gemini_usage_text({"已使用 100%", "重置时间：25:99"}, now, r) && r.ok &&
+          r.five_known && near(r.five_used, 1.0) && r.five_resets_at == 0,
+          "full usage with unparsable reset keeps percent only");
+    check(ap::parse_gemini_usage_text({"剩余点数：3"}, now, r) && r.ok && r.points_known &&
+          near(r.points, 3) && !r.five_known && !r.week_known,
+          "points-only page gives no invented percent");
+    check(ap::parse_gemini_usage_text({"更新时间：5 分钟前", "已使用 0%"}, now, r) && r.ok &&
+          r.age_known && near(r.age_seconds, 300) && !r.week_known,
+          "age-only snapshot without weekly window");
+    std::vector<std::string> too_many(257, "已使用 0%");
+    check(!ap::parse_gemini_usage_text(too_many, now, r) && !r.ok, "oversized text rejected");
+    check(!ap::parse_gemini_usage_text({"已使用 0%"}, 0, r) && !r.ok,
+          "invalid clock rejected");
+}
+
 void hub_tests() {
     ap::AntigravityHub hub;
     check(ap::parse_antigravity_hub(
@@ -470,7 +623,21 @@ int live_safe() {
         std::cout << snap.name << " available=" << snap.available << " sessions=" << snap.sessions.size()
                   << " working=" << working << " resting=" << resting << " failed=" << failed << '\n';
         if (snap.id == "gemini") {
-            std::cout << "  aggregate_only=true numeric_remaining=unsupported";
+            std::cout << "  quota_known=" << snap.quota.known
+                      << " five_known=" << snap.quota.five.known
+                      << " week_known=" << snap.quota.week.known
+                      << " balance_known=" << snap.quota.balance.known
+                      << " read_failed=" << snap.quota.read_failed;
+            if (snap.quota.five.known)
+                std::cout << " five_used=" << snap.quota.five.used
+                          << " five_resets_at=" << (long long)snap.quota.five.resets_at
+                          << " five_seen_at=" << (long long)snap.quota.five.seen_at;
+            if (snap.quota.week.known)
+                std::cout << " week_used=" << snap.quota.week.used
+                          << " week_resets_at=" << (long long)snap.quota.week.resets_at
+                          << " week_seen_at=" << (long long)snap.quota.week.seen_at;
+            if (snap.quota.balance.known)
+                std::cout << " points=" << snap.quota.balance.remaining;
             if (snap.quota.blocked_models >= 0) std::cout << " blocked_modes=" << snap.quota.blocked_models;
             std::cout << '\n';
         }
@@ -521,7 +688,8 @@ int live_safe() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--live-safe") return live_safe();
     if (argc != 1) { std::cerr << "usage: google_desktop_probe [--live-safe]\n"; return 2; }
-    quota_tests(); group_tests(); trajectory_tests(); gemini_tests(); hub_tests();
+    quota_tests(); group_tests(); trajectory_tests(); gemini_tests(); gemini_usage_tests();
+    hub_tests();
     std::cout << "Google desktop fixtures: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

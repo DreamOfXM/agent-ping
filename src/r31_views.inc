@@ -1471,26 +1471,40 @@ static float R31QuotaPill(ImDrawList* dl, float rightX, float cy, const UIRow& r
     }
     if (segs.empty()) {
         const ap::Balance b = R31BalanceOf(*t);
-        if (!b.known) return 0.0f;
-        // 余额是账，不是估算：能写完整就写完整（3,960 比 3.96K 好读）。
-        // token 数天生七八位，仍走紧凑档；完整写法挤到左边栏时也退回紧凑。
-        const bool counted = (b.unit == "tokens");
-        // 三位数以上的余额，小数位没有意义（3,963.65 积分 → 3,964 积分）；一元以下才留小数。
-        const auto norm = [](double v) { return v >= 100.0 ? std::round(v) : v; };
-        auto spell = [&](bool full) {
-            const auto f = [&](double v) {
-                const double n = norm(v);
-                return (full || counted) ? R31Num(n) : R31Compact(n);
+        // 胶囊说的是「此刻还剩多少」，超过一天就不该占这个位置——那格账留在额度卡上，
+        // 那里写着「上次读取 几月几日」，读者知道它旧。
+        if (b.known && now - b.seen_at <= 86400.0) {
+            // 余额是账，不是估算：能写完整就写完整（3,960 比 3.96K 好读）。
+            // token 数天生七八位，仍走紧凑档；完整写法挤到左边栏时也退回紧凑。
+            const bool counted = (b.unit == "tokens");
+            // 三位数以上的余额，小数位没有意义（3,963.65 积分 → 3,964 积分）；一元以下才留小数。
+            const auto norm = [](double v) { return v >= 100.0 ? std::round(v) : v; };
+            auto spell = [&](bool full) {
+                const auto f = [&](double v) {
+                    const double n = norm(v);
+                    return (full || counted) ? R31Num(n) : R31Compact(n);
+                };
+                std::string s = f(b.remaining);
+                if (b.total > 0) s += " / " + f(b.total);
+                if (!b.unit.empty()) s += " " + b.unit;
+                return s;
             };
-            std::string s = f(b.remaining);
-            if (b.total > 0) s += " / " + f(b.total);
-            if (!b.unit.empty()) s += " " + b.unit;
-            return s;
-        };
-        std::string s = spell(true);
-        if (rightX - (TextWidth(s, loc, T_S10B) + 16.0f) < limitL) s = spell(false);
-        segs.push_back({"", s});
-        stale = R31BalanceStale(b, now);
+            std::string s = spell(true);
+            if (rightX - (TextWidth(s, loc, T_S10B) + 16.0f) < limitL) s = spell(false);
+            segs.push_back({"", s});
+            stale = R31BalanceStale(b, now);
+        } else if (t->quota.blocked_models >= 0 && !t->quota.read_failed &&
+                   t->quota.availability_seen_at > 0 &&
+                   now - t->quota.availability_seen_at <= 600.0) {
+            // Gemini 桌面 App 的日志里没有数值余额，只有「几个模式被限」这一格真读数。
+            // 会话列表不该因为凑不出百分比就连这一格也不说；但读数一过期就不说，
+            // 免得把几分钟前的状态当成此刻还能跑。
+            segs.push_back({"", t->quota.blocked_models == 0
+                                   ? T("r_limit_not_reached", loc)
+                                   : RFmt(T("r_modes_limited", loc), t->quota.blocked_models)});
+        } else {
+            return 0.0f;
+        }
     }
     const std::string dot = "·";
     const float dotW = TextWidth(dot, loc, T_S9) + 8.0f;
@@ -2753,9 +2767,14 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
                            now - t.quota.availability_seen_at > 600.0;
         std::string value = t.quota.blocked_models == 0 ? T("r_limit_not_reached", loc) :
                             RFmt(T("r_modes_limited", loc), t.quota.blocked_models);
-        std::string note = T("r_limit_only", loc);
+        // 「具体余量未知」只在没有数值读数时才是真话：用量限额页读到了 5 小时/周/AI 点数，
+        // 这一行就只剩日志里的模式可用性，不再补那句自相矛盾的注。
+        const bool numbers = t.quota.five.known || t.quota.week.known || balance.known ||
+                             t.quota.credits_known || !t.quota.model_windows.empty();
+        std::string note = numbers ? std::string() : std::string(T("r_limit_only", loc));
         if (stale) {
-            note += " · " + std::string(T("r_stale", loc));
+            if (!note.empty()) note += " · ";
+            note += T("r_stale", loc);
             if (t.quota.availability_seen_at > 0) note += " · " + R31LimitStamp(t.quota.availability_seen_at);
         }
         readings.push_back({T("r_quota_status", loc), value, "", note, -1, stale});

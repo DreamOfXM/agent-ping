@@ -8137,6 +8137,30 @@ static void LoadProbeFixture() {
                 t.models[0].credits = 7.25;
                 t.models[1].has_parts = false;
             }
+        } else if (kind == "gemini") {
+            // Gemini 桌面 App 的读数形状：「设置→用量限额」那一页的界面文本经 Accessibility
+            // 读出，给 5 小时窗、周窗、「AI 点数」余额，外加日志里「几个模式被限」一格。
+            Tool* t = tool("gemini", "Gemini", true, false, 0);
+            t->quota.known = true;
+            t->quota.five.known = true;
+            t->quota.five.used = 0.0;
+            t->quota.five.resets_at = now + 3 * 3600.0 + 27 * 60.0;
+            t->quota.five.window_min = 300;
+            t->quota.five.seen_at = now - 40.0;
+            t->quota.week.known = true;
+            t->quota.week.used = 0.04;
+            t->quota.week.resets_at = now + 6 * 86400.0 + 3 * 3600.0;
+            t->quota.week.window_min = 10080;
+            t->quota.week.seen_at = now - 40.0;
+            t->quota.balance.known = true;
+            t->quota.balance.remaining = 0;
+            t->quota.balance.total = 0;             // 后台不给总点数：只有剩余数，没有分母
+            t->quota.balance.unit = "点数";
+            t->quota.balance.label = "AI 点数";
+            t->quota.balance.seen_at = now - 40.0;
+            t->quota.blocked_models = 0;
+            t->quota.availability_seen_at = now - 40.0;
+            row(ap::ST_WORKING, "gemini-chat", "Gemini", "gemini", "gm1", 18.0, 4);
         }
     }
     // Codex 也要一条完成记录：完成记录屏 / 详情屏才有第二个工具可点。

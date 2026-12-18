@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <climits>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fcntl.h>
@@ -714,8 +715,432 @@ bool parse_antigravity_trajectories(const std::string& body, double observed_at,
     return true;
 }
 
+namespace {
+
+struct UsageAffix { const char* prefix; const char* suffix; };
+
+std::string usage_trim(const std::string& s) {
+    std::size_t a = 0, b = s.size();
+    while (a < b && s[a] == ' ') ++a;
+    while (b > a && s[b - 1] == ' ') --b;
+    return s.substr(a, b - a);
+}
+
+// NBSP/制表/换行归一成空格并压掉连续空白：德语模板里 %d 与 %% 之间就是 NBSP。
+std::string usage_norm(const std::string& in) {
+    std::string spaced;
+    spaced.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const unsigned char c = in[i];
+        if (c == 0xC2 && i + 1 < in.size() && static_cast<unsigned char>(in[i + 1]) == 0xA0) {
+            spaced += ' ';
+            ++i;
+        } else if (c == '\t' || c == '\r' || c == '\n') {
+            spaced += ' ';
+        } else if (c >= 0x20) {
+            spaced += static_cast<char>(c);
+        }
+    }
+    std::string out;
+    out.reserve(spaced.size());
+    bool gap = false;
+    for (char c : spaced) {
+        if (c == ' ') { gap = true; continue; }
+        if (gap && !out.empty()) out += ' ';
+        gap = false;
+        out += c;
+    }
+    return out;
+}
+
+bool usage_affix(const std::string& line, const UsageAffix& a, std::string& middle) {
+    const std::string pre = a.prefix, suf = a.suffix;
+    if (line.size() <= pre.size() + suf.size()) return false;
+    if (line.compare(0, pre.size(), pre) != 0) return false;
+    if (line.compare(line.size() - suf.size(), suf.size(), suf) != 0) return false;
+    middle = line.substr(pre.size(), line.size() - pre.size() - suf.size());
+    return true;
+}
+
+bool usage_uint(const std::string& s, long long& out) {
+    if (s.empty() || s.size() > 12) return false;
+    long long value = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + (c - '0');
+    }
+    out = value;
+    return true;
+}
+
+const UsageAffix kUsagePct[] = {
+    {"已使用 ", "%"},               // zh_CN / zh_TW
+    {"使用了 ", "%"},               // zh_HK
+    {"", "% used"},                 // en
+    {"", "% を使用済み"},            // ja
+    {"", " % verwendet"},           // de（NBSP 归一后）
+    {"Quota utilizzata: ", "%"},    // it
+    {"", "% 사용됨"},                // ko
+};
+
+const char* const kUsageJustNow[] = {
+    "更新时间：刚刚",            // zh_CN
+    "更新時間：剛剛",            // zh_TW
+    "剛剛更新",                 // zh_HK
+    "Updated just now",         // en
+    "更新: たった今",            // ja
+    "Gerade eben aktualisiert", // de
+    "Dati appena aggiornati",   // it
+    "방금 업데이트됨",            // ko
+};
+
+const UsageAffix kUsageMinAgo[] = {
+    {"更新时间：", " 分钟前"},       // zh_CN
+    {"更新時間：", " 分鐘前"},       // zh_TW
+    {"上次更新時間：", " 分鐘前"},    // zh_HK
+    {"Updated ", " min ago"},      // en
+    {"更新: ", " 分前"},            // ja
+    {"Vor ", " Min. aktualisiert"},// de
+    {"Ultimo aggiornamento: ", " min fa"}, // it
+    {"", "분 전에 업데이트됨"},       // ko
+};
+
+const UsageAffix kUsageCredits[] = {
+    {"剩余点数：", ""},              // zh_CN
+    {"剩餘點數：", ""},              // zh_TW
+    {"尚餘 ", " 點數"},              // zh_HK
+    {"", " credits remaining"},     // en
+    {"残りのクレジット: ", ""},        // ja
+    {"", " verbleibende Guthabenpunkte"}, // de
+    {"", " crediti rimanenti"},     // it
+    {"", " 크레딧 남음"},             // ko
+};
+
+// 长的后缀/前缀排在前面：ja 的「にリセットされます」必须先于「にリセット」。
+const UsageAffix kUsageReset[] = {
+    {"重置时间：", ""},              // zh_CN
+    {"重設時間：", ""},              // zh_TW
+    {"將於", "重設"},                // zh_HK（RESETS_AT）
+    {"於 ", "重設"},                 // zh_HK（RESETS_DATETIME）
+    {"Resets at ", ""},             // en
+    {"Resets ", ""},                // en（RESETS_DATETIME）
+    {"", "にリセットされます"},        // ja（RESETS_DATETIME）
+    {"", "にリセット"},              // ja
+    {"Wird am ", " zurückgesetzt"}, // de（RESETS_DATETIME）
+    {"Wird um ", " zurückgesetzt"}, // de
+    {"Si resetta il giorno ", ""},  // it（RESETS_DATETIME）
+    {"Si resetta alle ore ", ""},   // it
+    {"", "에 초기화"},               // ko
+};
+
+int usage_month_token(const std::string& raw) {
+    std::string t;
+    t.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c >= 'A' && c <= 'Z') t += static_cast<char>(c - 'A' + 'a');
+        else t += static_cast<char>(c);
+    }
+    struct Name { const char* text; int month; };
+    static const Name names[] = {
+        {"janv", 1}, {"jan", 1}, {"ene", 1}, {"gen", 1}, {"feb", 2}, {"févr", 2}, {"fevr", 2},
+        {"mär", 3}, {"mrz", 3}, {"mar", 3}, {"abr", 4}, {"apr", 4}, {"avr", 4},
+        {"mai", 5}, {"may", 5}, {"juin", 6}, {"jun", 6}, {"giu", 6},
+        {"juil", 7}, {"jul", 7}, {"lug", 7}, {"ago", 8}, {"aug", 8}, {"août", 8}, {"aout", 8},
+        {"sep", 9}, {"set", 9}, {"oct", 10}, {"okt", 10}, {"ott", 10},
+        {"nov", 11}, {"déc", 12}, {"dec", 12}, {"dez", 12}, {"dic", 12},
+    };
+    for (const Name& n : names) {
+        const std::size_t len = std::strlen(n.text);
+        if (t.size() >= len && t.compare(0, len, n.text) == 0) return n.month;
+    }
+    return 0;
+}
+
+// 「12月24日20:32」/「12월 24일」：返回数字紧邻的 月/日。
+bool usage_cjk_date(const std::string& s, const char* month_mark, const char* day_mark,
+                    int& month, int& day) {
+    const std::string mm = month_mark, dd = day_mark;
+    const std::size_t mp = s.find(mm);
+    if (mp == std::string::npos || mp == 0) return false;
+    std::size_t a = mp;
+    while (a > 0 && s[a - 1] == ' ') --a;
+    std::size_t b = a;
+    while (b > 0 && s[b - 1] >= '0' && s[b - 1] <= '9' && a - b < 2) --b;
+    long long m = 0, d = 0;
+    if (!usage_uint(s.substr(b, a - b), m)) return false;
+    std::size_t p = mp + mm.size();
+    while (p < s.size() && s[p] == ' ') ++p;
+    std::size_t q = p;
+    while (q < s.size() && s[q] >= '0' && s[q] <= '9' && q - p < 2) ++q;
+    if (q == p || !usage_uint(s.substr(p, q - p), d)) return false;
+    std::size_t after = q;
+    while (after < s.size() && s[after] == ' ') ++after;
+    if (s.compare(after, dd.size(), dd) != 0) return false;
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    month = static_cast<int>(m);
+    day = static_cast<int>(d);
+    return true;
+}
+
+bool usage_clock(const std::string& s, int& hour, int& minute, std::size_t& begin,
+                 std::size_t& end) {
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] < '0' || s[i] > '9') continue;
+        std::size_t j = i;
+        while (j < s.size() && s[j] >= '0' && s[j] <= '9' && j - i < 2) ++j;
+        if (j >= s.size() || s[j] != ':') continue;
+        const std::size_t k = j + 1;
+        if (k + 2 > s.size() || s[k] < '0' || s[k] > '9' || s[k + 1] < '0' || s[k + 1] > '9') {
+            i = j;
+            continue;
+        }
+        if (k + 2 < s.size() && s[k + 2] >= '0' && s[k + 2] <= '9') {
+            i = k + 1;
+            continue;
+        }
+        int h = 0;
+        for (std::size_t p = i; p < j; ++p) h = h * 10 + (s[p] - '0');
+        const int m = (s[k] - '0') * 10 + (s[k + 1] - '0');
+        if (m > 59) continue;
+        std::size_t e = k + 2;
+        std::size_t tag = e;
+        while (tag < s.size() && s[tag] == ' ') ++tag;
+        bool twelve = false, pm = false;
+        if (tag + 2 <= s.size()) {
+            std::string t;
+            for (std::size_t p = tag; p < tag + 2; ++p) {
+                char c = s[p];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                t += c;
+            }
+            if (t == "am" || t == "pm") { twelve = true; pm = t == "pm"; e = tag + 2; }
+        }
+        if (twelve) {
+            if (h < 1 || h > 12) continue;
+            if (h == 12) h = 0;
+            if (pm) h += 12;
+        } else if (h > 23) {
+            continue;
+        }
+        hour = h;
+        minute = m;
+        begin = i;
+        end = e;
+        return true;
+    }
+    return false;
+}
+
+// 把「重置时间」那一格的文字解成绝对时刻。snapshot 是这份快照产生的时刻：
+// 只有钟点、没有日期的写法相对 snapshot 归到「今天/下一个该钟点」，这样陈旧快照
+// 里已经过去的钟点不会被错挪到明天。
+double usage_reset_time(const std::string& content, double snapshot) {
+    int hour = 0, minute = 0;
+    std::size_t begin = 0, end = 0;
+    if (!usage_clock(content, hour, minute, begin, end)) return 0;
+    const std::string rest = content.substr(0, begin) + " " + content.substr(end);
+    int month = 0, day = 0;
+    bool dated = usage_cjk_date(rest, "月", "日", month, day) ||
+                 usage_cjk_date(rest, "월", "일", month, day);
+    if (!dated) {
+        int candidate_month = 0, candidate_day = 0;
+        std::vector<long long> numbers;
+        std::size_t i = 0;
+        while (i < rest.size()) {
+            const unsigned char c = rest[i];
+            const bool word = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                              (c >= 'a' && c <= 'z') || c >= 0x80;
+            if (!word) { ++i; continue; }
+            std::size_t j = i;
+            while (j < rest.size()) {
+                const unsigned char d = rest[j];
+                if (!((d >= '0' && d <= '9') || (d >= 'A' && d <= 'Z') ||
+                      (d >= 'a' && d <= 'z') || d >= 0x80)) break;
+                ++j;
+            }
+            const std::string token = rest.substr(i, j - i);
+            i = j;
+            long long value = 0;
+            if (usage_uint(token, value)) {
+                if (value >= 1 && value <= 31 && numbers.size() < 4) numbers.push_back(value);
+            } else if (!candidate_month) {
+                candidate_month = usage_month_token(token);
+            }
+        }
+        if (candidate_month && !numbers.empty()) {
+            month = candidate_month;
+            day = static_cast<int>(numbers.front());
+            dated = true;
+        }
+    }
+    const time_t base_clock = static_cast<time_t>(std::floor(snapshot));
+    struct tm base{};
+    if (!localtime_r(&base_clock, &base)) return 0;
+    if (dated) {
+        struct tm t = base;
+        t.tm_mon = month - 1;
+        t.tm_mday = day;
+        t.tm_hour = hour;
+        t.tm_min = minute;
+        t.tm_sec = 0;
+        t.tm_isdst = -1;
+        const time_t first = mktime(&t);
+        if (first == static_cast<time_t>(-1)) return 0;
+        double candidate = static_cast<double>(first);
+        // 跨年：写的是月份+日子且已过去大半年，就是明年的那天。
+        if (candidate < snapshot - 86400.0 * 183.0) {
+            struct tm next = base;
+            next.tm_year = base.tm_year + 1;
+            next.tm_mon = month - 1;
+            next.tm_mday = day;
+            next.tm_hour = hour;
+            next.tm_min = minute;
+            next.tm_sec = 0;
+            next.tm_isdst = -1;
+            const time_t later = mktime(&next);
+            if (later == static_cast<time_t>(-1)) return 0;
+            candidate = static_cast<double>(later);
+        }
+        return candidate;
+    }
+    struct tm t = base;
+    t.tm_hour = hour;
+    t.tm_min = minute;
+    t.tm_sec = 0;
+    t.tm_isdst = -1;
+    const time_t first = mktime(&t);
+    if (first == static_cast<time_t>(-1)) return 0;
+    double candidate = static_cast<double>(first);
+    if (candidate <= snapshot - 300.0) {
+        struct tm next = base;
+        next.tm_mday += 1;
+        next.tm_hour = hour;
+        next.tm_min = minute;
+        next.tm_sec = 0;
+        next.tm_isdst = -1;
+        const time_t later = mktime(&next);
+        if (later == static_cast<time_t>(-1)) return 0;
+        candidate = static_cast<double>(later);
+    }
+    return candidate;
+}
+
+}  // namespace
+
+std::vector<std::string> gemini_usage_page_labels() {
+    return {"用量限额", "用量限制", "用量上限", "Usage limits", "使用量上限",
+            "Nutzungslimits", "Limiti di utilizzo", "사용량 한도"};
+}
+
+bool parse_gemini_usage_text(const std::vector<std::string>& lines, double now,
+                             GeminiUsageReading& out) {
+    out = {};
+    if (!std::isfinite(now) || now <= 0 || lines.size() > 256) return false;
+    struct Pct { int value = 0; std::size_t line = 0; };
+    struct Reset { std::string content; std::size_t line = 0; };
+    std::vector<Pct> pcts;
+    std::vector<Reset> resets;
+    bool age_known = false, points_known = false;
+    double age = 0;
+    long long points = 0;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::string line = usage_norm(lines[i]);
+        if (line.empty() || line.size() > 240) continue;
+        bool matched = false;
+        for (const UsageAffix& a : kUsagePct) {
+            std::string middle;
+            if (!usage_affix(line, a, middle)) continue;
+            matched = true;
+            long long value = 0;
+            if (usage_uint(usage_trim(middle), value) && value <= 100 && pcts.size() < 4)
+                pcts.push_back({static_cast<int>(value), i});
+            break;
+        }
+        if (matched) continue;
+        for (const char* just : kUsageJustNow) {
+            if (line == just) {
+                if (!age_known) { age_known = true; age = 0; }
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            for (const UsageAffix& a : kUsageMinAgo) {
+                std::string middle;
+                if (!usage_affix(line, a, middle)) continue;
+                matched = true;
+                long long value = 0;
+                if (usage_uint(usage_trim(middle), value) && value <= 100000 && !age_known) {
+                    age_known = true;
+                    age = static_cast<double>(value) * 60.0;
+                }
+                break;
+            }
+        }
+        if (matched) continue;
+        for (const UsageAffix& a : kUsageCredits) {
+            std::string middle;
+            if (!usage_affix(line, a, middle)) continue;
+            matched = true;
+            long long value = 0;
+            if (usage_uint(usage_trim(middle), value) && value <= 1000000000 && !points_known) {
+                points_known = true;
+                points = value;
+            }
+            break;
+        }
+        if (matched) continue;
+        for (const UsageAffix& a : kUsageReset) {
+            std::string middle;
+            if (!usage_affix(line, a, middle)) continue;
+            if (resets.size() < 4) resets.push_back({usage_trim(middle), i});
+            break;
+        }
+    }
+    if (pcts.empty() && !points_known) return false;
+    out.ok = true;
+    out.age_known = age_known;
+    out.age_seconds = age;
+    if (points_known) { out.points_known = true; out.points = static_cast<double>(points); }
+    const double snapshot = age_known ? now - age : now;
+    std::vector<double> reset_at(resets.size(), 0);
+    for (std::size_t r = 0; r < resets.size(); ++r)
+        reset_at[r] = usage_reset_time(resets[r].content, snapshot);
+    std::vector<bool> claimed(resets.size(), false);
+    auto attach = [&](std::size_t pct_line) -> double {
+        for (std::size_t r = 0; r < resets.size(); ++r) {
+            if (claimed[r] || resets[r].line <= pct_line) continue;
+            claimed[r] = true;
+            return reset_at[r];
+        }
+        return 0;
+    };
+    if (pcts.size() >= 2) {
+        out.five_known = true;
+        out.five_used = pcts[0].value / 100.0;
+        out.five_resets_at = attach(pcts[0].line);
+        out.week_known = true;
+        out.week_used = pcts[1].value / 100.0;
+        out.week_resets_at = attach(pcts[1].line);
+    } else if (pcts.size() == 1) {
+        const double reset = attach(pcts[0].line);
+        // 只有一个百分比时靠重置时刻分辨是哪一窗：跨天的重置只可能是周窗。
+        if (reset > 0 && reset - snapshot > 86400.0) {
+            out.week_known = true;
+            out.week_used = pcts[0].value / 100.0;
+            out.week_resets_at = reset;
+        } else {
+            out.five_known = true;
+            out.five_used = pcts[0].value / 100.0;
+            out.five_resets_at = reset;
+        }
+    }
+    return true;
+}
+
 #if !defined(__APPLE__) || defined(AP_GOOGLE_DESKTOP_PURE_PROBE)
-GoogleDesktopPlatformResult google_desktop_platform(const std::string&, const std::string&, double) {
+GoogleDesktopPlatformResult google_desktop_platform(const std::string&, const std::string&, double,
+                                                   double) {
     return {};
 }
 #endif
@@ -728,18 +1153,26 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
         std::string endpoint;
         Quota quota;
         double quota_refresh_after = 0;
+        Quota gemini_quota;
+        double gemini_usage_refresh_after = 0;
     };
     static Cache cache;
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
     if (cache.home != home) { cache = {}; cache.home = home; }
-    auto platform = google_desktop_platform(home,cache.endpoint,cache.quota_refresh_after);
+    auto platform = google_desktop_platform(home,cache.endpoint,cache.quota_refresh_after,
+                                            cache.gemini_usage_refresh_after);
     AgentSnap gemini;
     gemini.id = "gemini"; gemini.name = "Gemini"; gemini.client = "App";
     gemini.available = platform.gemini_available;
     const std::string logs = home + "/Library/Caches/com.google.GeminiMacOS/Logs";
     bool log_source = false;
-    if (cache.app_pid != platform.gemini_pid) forget_task(cache.log.state);
+    if (cache.app_pid != platform.gemini_pid) {
+        forget_task(cache.log.state);
+        // 换了进程（重启/退出/换账号）：旧进程的用量快照不再作数。
+        cache.gemini_quota = {};
+        cache.gemini_usage_refresh_after = 0;
+    }
     cache.app_pid = platform.gemini_pid;
     const bool log_ok = read_gemini_log(logs,cache.log,log_source);
     if (!log_ok) {
@@ -754,13 +1187,74 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
     } else if (platform.gemini_running && gemini.scan_error.empty()) {
         gemini.scan_error = "Gemini aggregate task state unknown or stale";
     }
+    if (platform.gemini_usage_busy) {
+        cache.gemini_usage_refresh_after = now + 15.0;
+    } else if (platform.gemini_usage_attempted) {
+        // 界面快照的读取节奏：一般是 5 分钟再读；读到的是 App 没刷新过的旧快照
+        //（「更新时间：N 分钟前」）就 90 秒后重进该页再试——App 的缓存够旧时切页会自己拉新。
+        cache.gemini_usage_refresh_after = now + 300.0;
+        GeminiUsageReading reading;
+        bool accepted = false;
+        if (platform.gemini_usage_ok && platform.gemini_usage_seen_at > 0) {
+            std::vector<std::string> lines;
+            const std::string& text = platform.gemini_usage_text;
+            std::size_t begin = 0;
+            while (lines.size() < 256) {
+                const std::size_t nl = text.find('\n', begin);
+                if (nl == std::string::npos) {
+                    if (begin < text.size()) lines.push_back(text.substr(begin));
+                    break;
+                }
+                lines.push_back(text.substr(begin, nl - begin));
+                begin = nl + 1;
+            }
+            if (parse_gemini_usage_text(lines, platform.gemini_usage_seen_at, reading) && reading.ok)
+                accepted = true;
+        }
+        Quota& quota = cache.gemini_quota;
+        if (accepted) {
+            if (reading.age_known && reading.age_seconds > 60.0)
+                cache.gemini_usage_refresh_after = now + 90.0;
+            const double snapshot = reading.age_known
+                ? std::max(0.0, platform.gemini_usage_seen_at - reading.age_seconds)
+                : platform.gemini_usage_seen_at;
+            if (reading.five_known) {
+                quota.five.known = true;
+                quota.five.used = reading.five_used;
+                quota.five.resets_at = reading.five_resets_at;
+                quota.five.window_min = 300;
+                quota.five.seen_at = snapshot;
+            }
+            if (reading.week_known) {
+                quota.week.known = true;
+                quota.week.used = reading.week_used;
+                quota.week.resets_at = reading.week_resets_at;
+                quota.week.window_min = 7 * 1440;
+                quota.week.seen_at = snapshot;
+            }
+            if (reading.points_known) {
+                quota.balance.known = true;
+                quota.balance.remaining = reading.points;
+                quota.balance.total = 0;
+                quota.balance.unit = "点数";
+                quota.balance.label = "AI 点数";
+                quota.balance.period_end = 0;
+                quota.balance.seen_at = snapshot;
+            }
+            if (quota.five.known || quota.week.known || quota.balance.known) quota.known = true;
+            quota.read_failed = false;
+        } else if (quota.five.known || quota.week.known || quota.balance.known) {
+            quota.read_failed = true;
+        }
+    }
+    gemini.quota = cache.gemini_quota;
     if (cache.log.state.blocked_modes >= 0 && cache.log.state.quota_at > 0 &&
         cache.log.state.quota_at <= now + 5) {
         // The source counts blocked modes, not remaining percent, balance, or individual tasks.
         gemini.quota.known = true;
         gemini.quota.blocked_models = cache.log.state.blocked_modes;
         gemini.quota.availability_seen_at = cache.log.state.quota_at;
-        gemini.quota.read_failed = !log_ok || !platform.gemini_running;
+        if (!log_ok || !platform.gemini_running) gemini.quota.read_failed = true;
     }
     AgentSnap antigravity;
     antigravity.id = "antigravity"; antigravity.name = "Antigravity"; antigravity.client = "IDE";

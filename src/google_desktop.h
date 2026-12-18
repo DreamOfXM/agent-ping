@@ -35,6 +35,29 @@ void consume_gemini_desktop_bytes(GeminiLogState& state, const std::string& byte
 bool gemini_desktop_session(const GeminiLogState& state, bool app_running,
                             double launched_at, double now, Session& session);
 
+/// 设置→「用量限额」这一页的读数（Gemini 桌面 App 自己的界面文字，经 Accessibility 读，
+/// 不截屏、不读凭据）。区块标题（当前用量/每周限额/使用 AI 点数）是服务器下发的文案、
+/// 不在 App 本地化文件里，所以只按出现顺序关联：第 1 个「已使用 N%」是 5 小时窗，
+/// 第 2 个是周窗；每个百分比之后出现的第一个「重置时间」归它。读不出就留 unknown，
+/// 绝不拿 token 用量推余额。
+struct GeminiUsageReading {
+    bool ok = false;
+    bool five_known = false;
+    double five_used = 0;       // 0..1
+    double five_resets_at = 0;  // epoch；0 ＝ 没有或解析不出
+    bool week_known = false;
+    double week_used = 0;       // 0..1
+    double week_resets_at = 0;
+    bool points_known = false;
+    double points = 0;          // 「使用 AI 点数」区块的剩余点数
+    bool age_known = false;     // 页面自报的「更新时间」
+    double age_seconds = 0;     // 这份快照已经旧了多少秒
+};
+bool parse_gemini_usage_text(const std::vector<std::string>& lines, double now,
+                             GeminiUsageReading& out);
+/// 设置页侧栏「用量限额」那一项的页名（Gemini App 各语言文案）：平台层靠它找行切页。
+std::vector<std::string> gemini_usage_page_labels();
+
 struct AntigravityHub {
     int pid = 0;
     int http_port = 0;
@@ -78,6 +101,11 @@ struct GoogleDesktopPlatformResult {
     bool gemini_running = false;
     int gemini_pid = 0;
     double gemini_launched_at = 0;
+    bool gemini_usage_attempted = false;
+    bool gemini_usage_ok = false;
+    bool gemini_usage_busy = false;  // Gemini 在前台：不抢它的窗口，稍后再试
+    double gemini_usage_seen_at = 0;
+    std::string gemini_usage_text;   // 用量页的 AXStaticText，一行一条（有上限）
     bool antigravity_available = false;
     bool tasks_ok = false;
     bool quota_attempted = false;
@@ -95,7 +123,8 @@ struct GoogleDesktopPlatformResult {
 
 GoogleDesktopPlatformResult google_desktop_platform(const std::string& home,
                                                    const std::string& cached_endpoint,
-                                                   double quota_refresh_after);
+                                                   double quota_refresh_after,
+                                                   double gemini_usage_refresh_after);
 std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now,
                                          double window_start);
 
