@@ -57,9 +57,15 @@ jobs:
             gh release delete-asset "$TAG" "$name" --repo "$GITHUB_REPOSITORY" \
               && echo "已删除旧附件 $name" || echo "无需删除 $name"
           done
+          # 版本名的两份副本一起传：删旧附件时四个名字都被清掉了，
+          # 只传稳定名会把「固定版本下载」的版本名附件弄丢。
+          cp dist/Agent-Ping-macos-arm64.zip "dist/Agent-Ping-${TAG}-macos-arm64.zip"
+          cp dist/Agent-Ping-macos-x86_64.zip "dist/Agent-Ping-${TAG}-macos-x86_64.zip"
           gh release upload "$TAG" \
             dist/Agent-Ping-macos-arm64.zip \
             dist/Agent-Ping-macos-x86_64.zip \
+            "dist/Agent-Ping-${TAG}-macos-arm64.zip" \
+            "dist/Agent-Ping-${TAG}-macos-x86_64.zip" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Read back what GitHub stored, and download it again
