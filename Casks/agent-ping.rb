@@ -1,5 +1,5 @@
 cask "agent-ping" do
-  version "0.1.23"
+  version "0.1.24"
 
   # URL 刻意带版本号，而不是 releases/latest/download 那种固定路径：Homebrew 的下载缓存以
   # URL 为键，URL 不变就永远命中第一次下的那份包，新版本发布后装到的还是旧版（sha256 根本没机会起作用）。
@@ -9,11 +9,11 @@ cask "agent-ping" do
   # staple → 替换同名附件，所以下面这两个 sha256 必须是**钉票之后**那一份的哈希。
   # staple 会改写字节：钉票前后的两个哈希别混用，抄错了 brew 100% 校验失败。
   on_arm do
-    sha256 "1b0f4b8bbd88ce9939a9185cee117e88bc8b76329e8e13d4deff2fc440119a79"
+    sha256 "10c62173e05867798a18dcfe2d3b4bc77c79de17ab95247453fed2af3591065d"
     url "https://github.com/DreamOfXM/agent-ping/releases/download/v#{version}/Agent-Ping-macos-arm64.zip"
   end
   on_intel do
-    sha256 "08cba2ad8f78c40b64bf1d5a695c99531130c7f3aa0bdf9286d881b3143a5ce4"
+    sha256 "fa39a7cfcb9c913d7d05d7c3cf75b01b91b09dfb84ffe1a9e63e08b7c42c6d73"
     url "https://github.com/DreamOfXM/agent-ping/releases/download/v#{version}/Agent-Ping-macos-x86_64.zip"
   end
 
