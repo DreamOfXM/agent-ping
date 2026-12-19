@@ -1,11 +1,11 @@
 class AgentPing < Formula
   desc "Menu-bar panel showing which AI coding agent is running, waiting, or stuck"
   homepage "https://github.com/DreamOfXM/agent-ping"
-  version "0.1.24"
+  version "0.1.32"
   # URL 里的标签名跟着 version 走：0.1.7 那次 version/url/sha256 三行各写各的，
   # 版本号一挪就有人只改其中一行，装出来的是上一版的源码。
   url "https://github.com/DreamOfXM/agent-ping/archive/refs/tags/v#{version}.tar.gz"
-  sha256 "0fcd063ab115b7eed7a0851834030589cd6ddea4a10552d533d4b645b757b2b7"
+  sha256 "ebcd7cd5449a42fe27360b5673dca083111048eb73a525b30b52cd89c1fdc218"
   license "Apache-2.0"
 
   depends_on macos: :ventura
