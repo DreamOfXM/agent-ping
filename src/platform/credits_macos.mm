@@ -232,6 +232,22 @@ pid_t FrontPid() {
     return pid;
 }
 
+// 「用户此刻在操作」的判据：只认按键、按下鼠标键、滚轮。
+// 不能用 kCGAnyInputEventType——它把纯鼠标移动也算进来，而鼠标会自己抖：
+// 2026-12-19 实测这个值长期停在 0.00x 秒，按菜单的空闲守卫于是永远过不了，
+// 积分余额一小时都刷不新。
+double SecondsSinceHumanInput() {
+    const CGEventSourceStateID st = kCGEventSourceStateCombinedSessionState;
+    const CGEventType kinds[] = { kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown,
+                                  kCGEventOtherMouseDown, kCGEventScrollWheel };
+    double least = 1e18;
+    for (CGEventType k : kinds) {
+        const double s = CGEventSourceSecondsSinceLastEventType(st, k);
+        if (s < least) least = s;
+    }
+    return least;
+}
+
 }  // namespace
 
 bool ap_ax_workbuddy_points(bool allow_open, bool* opened, char* out, int outlen,
@@ -264,11 +280,9 @@ bool ap_ax_workbuddy_points(bool allow_open, bool* opened, char* out, int outlen
             }
             const bool wb_front = front_pid == pid ||
                 (front && [[front bundleIdentifier] isEqualToString:@"com.tencent.workbuddy.mac"]);
-            // 守卫：系统空闲 ≥2 秒才动手（用户正在打字时别把菜单弹出来抢键盘）；
-            // WorkBuddy 在前台也不碰——用户自己开着它时菜单可能正被别人用。
-            if (front && !wb_front &&
-                CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,
-                                                       kCGAnyInputEventType) >= 2.0) {
+            // 守卫：5 秒内没敲过键、没按过鼠标、没滚过轮才动手（别在用户操作中间抢键盘）；
+            // 鼠标自己抖不算操作。WorkBuddy 在前台也不碰——那时菜单是用户在用。
+            if (front && !wb_front && SecondsSinceHumanInput() >= 5.0) {
                 AXUIElementRef button = CopyAccountPopup(ax);
                 if (button) {
                     const bool pressed = AXUIElementPerformAction(button, CFSTR("AXPress")) == kAXErrorSuccess;

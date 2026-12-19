@@ -11,7 +11,7 @@
 bool ap_ax_texts(const char* proc_name, const char* bundle_id, char* out, int outlen,
                  int max_texts);
 /// WorkBuddy 的「积分余额 / 套餐」只在头像（账号）弹出菜单里现拉现显。
-/// 菜单已开 → 纯被动读（不动用户的菜单）；关着且 allow_open、系统空闲 ≥2s、
+/// 菜单已开 → 纯被动读（不动用户的菜单）；关着且 allow_open、5 秒内没有按键／点击／
 /// WorkBuddy 不在前台时 → AXPress 全树唯一的账号 AXPopUpButton 打开菜单，读到后
 /// 原样按回去，并把被带走的前台还给原来的 App。*opened＝这次是我们打开过菜单。
 bool ap_ax_workbuddy_points(bool allow_open, bool* opened, char* out, int outlen,
