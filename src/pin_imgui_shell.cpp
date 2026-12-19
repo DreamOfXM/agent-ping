@@ -2391,6 +2391,7 @@ static ImU64 g_agentTexGemini = 0, g_agentTexAntigravity = 0;
 /// `.cv-a .g i{background-color:…;mask:url(...)}` 只有贴纹理才认，画的时候乘墨色。
 static ImU64 g_markTexQoder = 0, g_markTexWorkBuddy = 0, g_markTexZCode = 0, g_markTexClaude = 0, g_markTexQwenWork = 0, g_markTexCodex = 0;
 static ImU64 g_markTexDeepSeek = 0;
+static ImU64 g_markTexGemini = 0, g_markTexAntigravity = 0;
 // ── 自绘横幅：券到账时在桌面弹一块小卡（2026-10-30 用户拍板「我们自己画一块横幅窗」）──
 // 为什么不走系统横幅：那条通道先要过「系统设置→通知→Agent Ping」这道闸，本机实测档位是
 // 「被关着」，ap_notify_post 于是只返回 1（兜底出声）——人眼前什么都没有。自己画不欠授权。
@@ -7144,7 +7145,8 @@ static float EdgeMarkPx(const std::string& agent) {
          : agent == "zcode" ? 14.1f : agent == "claude" ? 16.0f
          : agent == "opencode" ? 15.0f : agent == "qwenworkcn" ? 15.0f
          : agent == "pi" ? 13.5f : agent == "codex" ? 16.7f
-         : agent == "dsh" ? 18.0f : 0.0f;
+         : agent == "dsh" ? 18.0f : agent == "gemini" ? 16.0f
+         : agent == "antigravity" ? 16.8f : 0.0f;
 }
 /// 一枚剪影：有位图按 SIZE 表画；没有的回退 11px/600 首字母（稿子 markHTML 的 fallback）。
 static void EdgeMark(ImDrawList* dl, float cx, float cy, const std::string& agent,
@@ -7808,6 +7810,22 @@ static void LoadProbeFixture() {
         fd2->at = midnight + 22 * 3600.0 + 33 * 60.0;
         // 与 kDone 同一本已读账：合成点击消「待查看」的那一轮重装载不许把它抹回未看。
         for (UIRow* d : {fd1, fd2}) {
+            const long long kat = (long long)d->at;
+            const auto kit = g_seen.find(d->key);
+            d->unseen = kit == g_seen.end() || kit->second < kat;
+        }
+    }
+    // AGENTPING_EDGE_F_GOOGLE=1：柱上再补 Gemini / Antigravity 两枚。这两家 2026-12-19
+    // 之前没有剪影位图，一直掉回 11px 首字母（用户看到的就是「一个大 G」），开这个口是为
+    // 了让那两枚在实拍里真的出现一次。不并进 F_FIXTURE：那个版面已经拍过定稿图。
+    if (getenv("AGENTPING_EDGE_F_GOOGLE")) {
+        UIRow* gg = row(ap::ST_WORKING, "trip-notes", "Gemini", "gemini", "g-run1", 26.0, 7);
+        gg->title = "【样例】周末行程怎么排";
+        UIRow* ga = row(ap::ST_RESTING, "site-refresh", "Antigravity", "antigravity", "g-done1",
+                        at(20, 12), 24);
+        ga->title = "【样例】官网文案改版";
+        ga->at = midnight + 20 * 3600.0 + 12 * 60.0;
+        for (UIRow* d : {gg, ga}) {
             const long long kat = (long long)d->at;
             const auto kit = g_seen.find(d->key);
             d->unseen = kit == g_seen.end() || kit->second < kat;

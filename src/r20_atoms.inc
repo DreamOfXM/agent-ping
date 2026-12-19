@@ -376,6 +376,8 @@ static void MarkUpload() {
     g_markTexQwenWork = RMakeMaskTex(kMark2N, kMark2HexQwenWork);
     g_markTexCodex = RMakeMaskTex(kMark2N, kMark2HexCodex);
     g_markTexDeepSeek = RMakeMaskTex(kMark2N, kMark2HexDeepSeek);
+    g_markTexGemini = RMakeMaskTex(kMark2N, kMark2HexGemini);
+    g_markTexAntigravity = RMakeMaskTex(kMark2N, kMark2HexAntigravity);
 }
 static ImU64 MarkTex(const std::string& agent) {
     return agent == "qoder" ? g_markTexQoder
@@ -384,7 +386,9 @@ static ImU64 MarkTex(const std::string& agent) {
            : agent == "claude" ? g_markTexClaude
            : agent == "qwenworkcn" ? g_markTexQwenWork
            : agent == "codex" ? g_markTexCodex
-           : agent == "dsh" ? g_markTexDeepSeek : 0;
+           : agent == "dsh" ? g_markTexDeepSeek
+           : agent == "gemini" ? g_markTexGemini
+           : agent == "antigravity" ? g_markTexAntigravity : 0;
 }
 /// 一枚剪影，居中画在 (cx,cy)；没有位图的那家退回同墨的首字母，不许画成别的形状。
 static void MarkGlyph(ImDrawList* dl, float cx, float cy, const std::string& agent,
