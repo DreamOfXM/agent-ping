@@ -30,6 +30,11 @@ static const ImU32 k31Red      = IM_COL32(255, 176, 155, 255);  // --red #FFB09B
 static const ImU32 k31Green    = IM_COL32(141, 227, 191, 255);  // --green #8DE3BF
 static const ImU32 k31Amber    = IM_COL32(255, 209, 143, 255);  // --amber #FFD18F（额度 ≥75%）
 static const ImU32 k31Violet   = IM_COL32(201, 184, 255, 255);  // --violet #C9B8FF（周环底色）
+// 时间窗的身份色：5 小时＝冷蓝，周＝紫。原先同一张卡里两格共用品牌色 t.hue，
+// 除了标签文字没有任何视觉区别（2026-12-19 实拍：用户分辨不出哪格是周额度）。
+// 周色比 --violet 更饱和一档，因为胶囊标签只有 9px、卡片标签 11px，淡紫和浅蓝分不开。
+static const ImU32 k31Win5h    = IM_COL32(172, 208, 255, 255);  // 同 --blue
+static const ImU32 k31WinWeek  = IM_COL32(190, 156, 255, 255);
 static const ImU32 k31White    = IM_COL32(255, 255, 255, 255);
 
 // 面板底：稿子是 rgba(28,34,43,.46) 压在一张壁纸上再磨砂。这里没有壁纸也没有模糊，
@@ -1465,17 +1470,18 @@ static float R31QuotaPill(ImDrawList* dl, float rightX, float cy, const UIRow& r
     const Tool* t = R31ToolOf(r.agent_id);
     if (!t || !t->present()) return 0.0f;
     // 一段＝一个读数：标签压一档颜色，数值提亮加粗，扫一眼先抓到数字。
-    struct Seg { std::string lab, val; };
+    struct Seg { std::string lab, val; ImU32 hue = 0; };
     std::vector<Seg> segs;
     bool stale = false;
     const ap::QuotaWindow& five = t->quota.five;
     const ap::QuotaWindow& week = t->quota.week;
     if (five.known) {
-        segs.push_back({T("r_5h", loc), std::to_string(R31RemainPct(five)) + "%"});
+        segs.push_back({T("r_5h", loc), std::to_string(R31RemainPct(five)) + "%", k31Win5h});
         stale = stale || R31QuotaStale(five, now);
     }
     if (week.known) {
-        segs.push_back({T("r_week_short", loc), std::to_string(R31RemainPct(week)) + "%"});
+        segs.push_back({T("r_week_short", loc), std::to_string(R31RemainPct(week)) + "%",
+                        k31WinWeek});
         stale = stale || R31QuotaStale(week, now);
     }
     if (segs.empty()) {
@@ -1538,7 +1544,8 @@ static float R31QuotaPill(ImDrawList* dl, float rightX, float cy, const UIRow& r
         for (size_t i = 0; i < n; i++) {
             if (i) cx = R31Mid(dl, cx + 4.0f, cy, dot, loc, WithA(k31Muted, 170), T_S9) + 4.0f;
             if (!segs[i].lab.empty())
-                cx = R31Mid(dl, cx, cy, segs[i].lab, loc, WithA(k31Blue, stale ? 190 : 215),
+                cx = R31Mid(dl, cx, cy, segs[i].lab, loc,
+                            WithA(segs[i].hue ? segs[i].hue : k31Blue, stale ? 190 : 215),
                             T_S9) + 3.0f;
             cx = R31Mid(dl, cx, cy, segs[i].val, loc, stale ? WithA(k31Fg, 200) : k31Fg, T_S10B);
         }
@@ -2634,9 +2641,11 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
         bool stale = false;
         std::string key, basis;                              // 非空 key = 可展开核对
         std::vector<std::pair<std::string, std::string>> detail;
+        ImU32 hue = 0;      // 非 0＝这格属于哪个时间窗（见 k31Win5h/k31WinWeek）；0＝沿用品牌色
     };
     std::vector<Reading> readings;
-    auto window = [&](const ap::QuotaWindow& q, const std::string& label, bool precise = false) {
+    auto window = [&](const ap::QuotaWindow& q, const std::string& label, ImU32 hue,
+                      bool precise = false) {
         if (!q.known) return;
         const bool stale = t.quota.read_failed || R31QuotaStale(q, now);
         std::string note;
@@ -2647,7 +2656,10 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
         char amount[32];
         if (precise) snprintf(amount, sizeof amount, "%.1f%%", std::clamp(1.0 - q.used, 0.0, 1.0) * 100.0);
         else snprintf(amount, sizeof amount, "%d%%", R31RemainPct(q));
-        readings.push_back({label, amount, "", note, R31RemainPct(q), stale});
+        Reading out;
+        out.label = label; out.value = amount; out.note = note;
+        out.percent = R31RemainPct(q); out.stale = stale; out.hue = hue;
+        readings.push_back(std::move(out));
     };
     // 池 × 窗（Antigravity 汇总接口）接管额度这一屏： five/week 两格是它汇总出来的最紧值，
     // 再单独摆一遍就成了同一个数出现两次。
@@ -2665,6 +2677,7 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
             snprintf(amt, sizeof amt, "%.1f%%", std::clamp(1.0 - pw.reading.used, 0.0, 1.0) * 100.0);
             out.value = amt;
             out.percent = R31RemainPct(pw.reading);
+            out.hue = pw.window == "weekly" ? k31WinWeek : pw.window == "5h" ? k31Win5h : 0;
             out.stale = t.quota.read_failed || R31QuotaStale(pw.reading, now);
             if (out.stale) {
                 out.note = T("r_stale", loc);
@@ -2706,8 +2719,8 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
             readings.push_back(std::move(out));
         }
     } else {
-    window(t.quota.five, T("r_5h", loc));
-    window(t.quota.week, T("r_week", loc));
+    window(t.quota.five, T("r_5h", loc), k31Win5h);
+    window(t.quota.week, T("r_week", loc), k31WinWeek);
     // clientModelConfigs 是「基模型 × 推理档位」的目录，一份额度会逐条重复报同一个读数
     //（12-18 用户实拍：19 条各显 98.9%，看着像 19 份独立余额）。归组见 quota_display_rows：
     // 只合并显示、不合并数据，同组读数不一致就分行，展开可逐条核对，不取平均。
@@ -2739,6 +2752,7 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
         snprintf(amount, sizeof amount, "%.1f%%", std::clamp(1.0 - q.used, 0.0, 1.0) * 100.0);
         out.value = amount;
         out.percent = R31RemainPct(q);
+        out.hue = k31Win5h;     // quotaInfo 逐条只报 5 小时窗，周窗不在这里（见 pool_window_configs）
         out.stale = t.quota.read_failed || R31QuotaStale(q, now);
         std::vector<std::string> notes;
         if (out.stale) {
@@ -2865,18 +2879,19 @@ static float R31QuotaCard(ImDrawList* dl, float x, float y, float w, const Tool&
         R31Mid(dl, x + 16.0f, cy + 10.0f,
                ClipToWidth(r.label, w - 32.0f - (r.unit.empty() ? 0.0f : TextWidth(r.unit, loc, T_S11) + 12.0f)
                                - (r.key.empty() ? 0.0f : 20.0f), loc, T_S11),
-               loc, k31Sec, T_S11);
+               loc, r.stale ? k31Muted : (r.hue ? WithA(r.hue, 240) : k31Sec), T_S11);
         if (!r.unit.empty()) DrawTextRight(dl, x + w - 16.0f, TextMid(cy + 10.0f, T_S11, loc),
                                          r.unit, loc, k31Sec, T_S11);
         const ImU32 color = r.stale ? k31Muted : r.percent == 0 ? k31Red : k31Fg;
         R31Mid(dl, x + 16.0f, cy + 36.0f, r.value, loc, color, T_N23);
         if (r.percent >= 0) {
+            const ImU32 bar = r.hue ? r.hue : t.hue;
             dl->AddRectFilled(ImVec2(x + 16.0f, cy + 58.0f), ImVec2(x + w - 16.0f, cy + 63.0f),
-                              WithA(t.hue, 26), 2.5f);
+                              WithA(bar, 26), 2.5f);
             if (r.percent > 0)
                 dl->AddRectFilled(ImVec2(x + 16.0f, cy + 58.0f),
                                   ImVec2(x + 16.0f + (w - 32.0f) * r.percent / 100.0f, cy + 63.0f),
-                                  t.hue, 2.5f);
+                                  bar, 2.5f);
         }
         cy += 73.0f;
         if (!r.note.empty()) {
