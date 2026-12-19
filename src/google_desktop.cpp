@@ -13,6 +13,9 @@
 #include <sys/stat.h>
 #include <unordered_set>
 #include <unistd.h>
+#ifdef AP_HAVE_SQLITE
+#include <sqlite3.h>
+#endif
 
 namespace ap {
 namespace {
@@ -386,6 +389,98 @@ void consume_gemini_desktop_bytes(GeminiLogState& state, const std::string& byte
         begin = newline + 1;
     }
 }
+
+#ifdef AP_HAVE_SQLITE
+/// Gemini 桌面 App 自己的会话目录：Core Data 库
+/// `~/Library/Caches/com.google.GeminiMacOS/Gemini/<账号>/ChatInfo2.store`。
+/// 明文列只有会话 id、时间、以及一条消息是不是你发的；标题与正文都在
+/// ZENCRYPTEDPROTOBYTES 里——那是 2EBAFECA 魔数的密文，密钥锁在它自己的私有
+/// 钥匙串组（Gemini Safe Storage / Gemini Keys）。本面板一列都不读那一列、不解密，
+/// 所以行上给的是 id 尾号而不是会话标题（读标题要么弹系统授权、要么碰私聊内容）。
+struct GeminiChatRow {
+    std::string uuid;
+    double updated = 0;
+    int messages = 0;
+    int turns = 0;
+    double first = 0;
+};
+
+/// Core Data 的时间戳是「自 2001-01-01 起的秒」，不是 unix 秒。
+static const double kCoreDataEpoch = 978307200.0;
+
+/// 行上的短标签：去掉 `c_` 前缀取前 8 位，够让人认出是哪一条，也不带任何内容。
+std::string gemini_chat_label(const std::string& uuid) {
+    std::string t = uuid.compare(0, 2, "c_") == 0 ? uuid.substr(2) : uuid;
+    if (t.size() > 8) t = t.substr(0, 8);
+    return t;
+}
+
+/// 至多每 20 秒真读一次库：扫描是 3 秒一轮，每轮开库跑三个子查询纯白烧。
+bool gemini_chat_rows(const std::string& home, double now, std::vector<GeminiChatRow>& out) {
+    static std::mutex cm;
+    static std::vector<GeminiChatRow> cached;
+    static std::string cached_path;
+    static std::time_t cached_mtime = 0;
+    static double cached_at = 0;
+    std::lock_guard<std::mutex> lock(cm);
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root(home + "/Library/Caches/com.google.GeminiMacOS/Gemini");
+    std::string best;
+    std::time_t best_mtime = 0;
+    if (!fs::is_directory(root, ec)) return false;
+    for (const fs::directory_entry& acc : fs::directory_iterator(root, ec)) {
+        if (!acc.is_directory(ec)) continue;
+        const std::string cand = (acc.path() / "ChatInfo2.store").string();
+        struct stat st{};
+        if (stat(cand.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid()) continue;
+        if (st.st_mtime > best_mtime) { best_mtime = st.st_mtime; best = cand; }
+    }
+    if (best.empty()) return false;
+    if (best == cached_path && best_mtime == cached_mtime && now - cached_at < 20.0) {
+        out = cached;
+        return !out.empty();
+    }
+    std::vector<GeminiChatRow> rows;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(best.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
+                        nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    sqlite3_busy_timeout(db, 250);
+    sqlite3_exec(db, "PRAGMA query_only=1;", nullptr, nullptr, nullptr);
+    // 库是 WAL：只读打开靠得着现成的 -shm。取不到（比如刚被回收）就整路退化成
+    // 「没有会话级信息」，不拿旧缓存冒充新读数。
+    const char* sql =
+        "select i.ZCHATUUID, i.ZLASTUPDATEDTIME,"
+        " (select count(*) from ZCHATMESSAGESTOREDMODEL m where m.ZCHATUUID=i.ZCHATUUID),"
+        " (select coalesce(sum(m.ZISUSERTURN),0) from ZCHATMESSAGESTOREDMODEL m where m.ZCHATUUID=i.ZCHATUUID),"
+        " (select min(m.ZCREATEDTIME) from ZCHATMESSAGESTOREDMODEL m where m.ZCHATUUID=i.ZCHATUUID)"
+        " from ZCHATINFOSTOREDMODEL i order by i.ZLASTUPDATEDTIME desc limit 60;";
+    sqlite3_stmt* st = nullptr;
+    const bool ok = sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK;
+    while (ok && sqlite3_step(st) == SQLITE_ROW) {
+        GeminiChatRow r;
+        const unsigned char* u = sqlite3_column_text(st, 0);
+        if (u) r.uuid = reinterpret_cast<const char*>(u);
+        r.updated = sqlite3_column_double(st, 1) + kCoreDataEpoch;
+        r.messages = (int)sqlite3_column_int64(st, 2);
+        r.turns = (int)sqlite3_column_int64(st, 3);
+        r.first = sqlite3_column_double(st, 4) + kCoreDataEpoch;
+        if (!r.uuid.empty() && r.updated > 0) rows.push_back(std::move(r));
+    }
+    if (st) sqlite3_finalize(st);
+    sqlite3_close(db);
+    if (rows.empty()) return false;
+    cached = rows;
+    cached_path = best;
+    cached_mtime = best_mtime;
+    cached_at = now;
+    out = cached;
+    return true;
+}
+#endif  // AP_HAVE_SQLITE
 
 bool gemini_desktop_session(const GeminiLogState& state, bool app_running,
                             double launched_at, double now, Session& session) {
@@ -1244,6 +1339,30 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
         if (gemini.available || log_source) gemini.scan_error = "Gemini diagnostic log unavailable";
     }
     gemini.available = gemini.available || log_source;
+#ifdef AP_HAVE_SQLITE
+    std::vector<GeminiChatRow> chats;
+    if (gemini_chat_rows(home,now,chats)) {
+        const bool app_busy = cache.log.state.state == ST_WORKING;
+        for (size_t i = 0; i < chats.size() && gemini.sessions.size() < 40; ++i) {
+            const GeminiChatRow& c = chats[i];
+            if (c.updated < window_start) continue;             // 窗外：这一屏不摆
+            Session s;
+            s.id = "gemini-" + c.uuid;
+            s.title = "Gemini " + gemini_chat_label(c.uuid);    // id 尾号，不是会话标题
+            s.client = "App";
+            s.await_src = QS_DB;
+            s.last_activity = c.updated;
+            s.first_activity = c.first >= window_start ? c.first : 0;
+            s.turns = c.turns;                                  // 你打出去的指令条数
+            // 忙态只有 App 级证据：日志的 agentModeTask 不带会话 id（会话 id 在日志里
+            // 一律写成 [REDACTED]），所以只把「在跑」记到这一刻最新鲜的那条上，且要求
+            // 它 120 秒内真的动过；不然整列都留 resting，不拿聚合态冒充单条会话的状态。
+            if (i == 0 && app_busy && now - c.updated <= 120.0) s.state = ST_WORKING;
+            gemini.sessions.push_back(std::move(s));
+        }
+    }
+    if (gemini.sessions.empty()) {
+#endif
     Session aggregate;
     if (gemini_desktop_session(cache.log.state,platform.gemini_running,
                                platform.gemini_launched_at,now,aggregate)) {
@@ -1252,6 +1371,9 @@ std::vector<AgentSnap> scan_google_desktop(const std::string& home, double now, 
     } else if (platform.gemini_running && gemini.scan_error.empty()) {
         gemini.scan_error = "Gemini aggregate task state unknown or stale";
     }
+#ifdef AP_HAVE_SQLITE
+    }
+#endif
     if (platform.gemini_usage_busy) {
         cache.gemini_usage_refresh_after = now + 15.0;
     } else if (platform.gemini_usage_attempted) {

@@ -70,7 +70,7 @@ brew uninstall agent-ping && brew untap DreamOfXM/agent-ping
 - **只在菜单栏。** 装完从启动台打开一次：它没有 Dock 图标，也没有能切回来的窗口，只在菜单栏右端、时钟旁边留一颗「椭圆里一颗星」。第一次启动会自己打开面板。
 - **总览屏**把等你授权、等你回答、出错结束的会话排成队列。双击一行，跳回那条会话。
 - **用量与额度屏**和**权益屏**看各家的余额、今日用量，以及各家自己记的领取状态。会话列表里每一行的 tokens／Credits 前面都写着「已用」，剩下的额度另画成右侧胶囊：Antigravity 行给已用 tokens，WorkBuddy 行给已用 tokens 与积分余额。同一账户的 5 小时窗与周窗分色：5 小时是冷蓝、周是紫，标签和进度条同色，两格数字不会看着像同一个数。
-- **两个 Google 桌面 App。** 装了 Gemini 桌面 App 或 Antigravity，它们各占一路来源：在跑／在等进队列，额度进「用量与额度」屏。Antigravity 把同一份额度按它自己的模型目录归成一行（展开能逐条核对原始报数），并给出它自己记的已用 tokens；Gemini 的数字来自它自己「设置 → 用量限额」页上的 5 小时窗、周窗和 AI 点数（经辅助功能读页面文字，见[隐私](#隐私)），另有日志里的「哪几个模式触了上限」。读不到就写未知，不拿 token 用量推算。
+- **两个 Google 桌面 App。** 装了 Gemini 桌面 App 或 Antigravity，它们各占一路来源：在跑／在等按会话逐行进队列，额度进「用量与额度」屏。Antigravity 把同一份额度按它自己的模型目录归成一行（展开能逐条核对原始报数），并给出它自己记的已用 tokens；Gemini 的数字来自它自己「设置 → 用量限额」页上的 5 小时窗、周窗和 AI 点数（经辅助功能读页面文字，见[隐私](#隐私)），另有日志里的「哪几个模式触了上限」。读不到就写未知，不拿 token 用量推算。
 - **右缘窄柱。** 面板收起后，屏幕右缘留一根 44pt 窄柱：谁在等、谁刚完成，不切窗口就知道。
 - **提醒**按会话去重，只发一次。横幅发不出去改用声音。「免打扰」只暂停发送。
 - **界面**内置中／英／德／意／日／韩六种语言，设置屏直接切换。
@@ -102,7 +102,7 @@ brew uninstall agent-ping && brew untap DreamOfXM/agent-ping
 - **ZCode** — `~/.zcode/cli/db/db.sqlite`：会话、每条的最后一句、token 用量、子代理记录，还有没回完的那条「等你回答」（只读）。它的 5 小时／周两窗不写进这个库，见上面第二条例外
 - **WorkBuddy** — `~/.workbuddy/workbuddy.db`、`~/.workbuddy/projects`：会话、token 用量；套餐与积分余额取自它自己的账号菜单（见上面第四条例外）
 - **OpenCode** — `~/.local/share/opencode/opencode.db`（认 `$XDG_DATA_HOME`）：标题、工作目录、更新时间、token 用量、工具状态（只读）
-- **Gemini 桌面 App** — `~/Library/Caches/com.google.GeminiMacOS/Logs`：它自己记的任务开始／计划／结束／触及上限，用来判「在跑」还是「在等」；只读这些事件行，不读聊天正文。5 小时窗、周窗与剩余 AI 点数取自它自己的「设置 → 用量限额」页（见上面第三条例外）
+- **Gemini 桌面 App** — `~/Library/Caches/com.google.GeminiMacOS/Logs`：它自己记的任务开始／计划／结束／触及上限，用来判「在跑」还是「在等」；只读这些事件行，不读聊天正文。5 小时窗、周窗与剩余 AI 点数取自它自己的「设置 → 用量限额」页（见上面第三条例外）。逐会话行另取自 `~/Library/Caches/com.google.GeminiMacOS/Gemini/<账号>/ChatInfo2.store`（只读打开、`PRAGMA query_only=1`），只取明文的会话 id、最近活动时间、消息数和「其中几轮是你发的」；标题和正文都在 `ZENCRYPTEDPROTOBYTES` 那一列的密文里，那一列一字节都不读，也不碰它的钥匙串
 - **Antigravity** — `~/.gemini/antigravity/daemon/hub_*` 加它自己的本地端口：任务的状态、工作目录、摘要与时间，还有端点自己报的每一格额度——逐条模型配置的 5 小时剩余比例与重置时刻，加上只有汇总接口才给的周窗。额度按「池 × 时间窗」一行一格，5 小时那行展开能逐条核对原始报数；周行展开给的是端点在这一组里自己列出的成员模型（这一窗它只给整池一个比例，不逐条报数）。Gemini 那一池与第三方那一池的数字不会并成一处。已用 tokens 来自同端口逐步的 `modelUsage`，只取 inputTokens／outputTokens／cacheReadTokens 三个数字（按 messageId 去重），响应里的其余内容不保留
 - **权益领取** — `~/.workbuddy/logs/main.log`、`~/Library/Application Support/com.qoder.app.stable/logs/*/main.log`、`~/.zcode/v2/logs/<日期>.log`：各家自己记的签到结果、可领状态、面值与作废时间
 - **账户余额** — `~/.codex/sessions/**`、`~/Library/Application Support/com.qoder.app.stable/logs/*/main.log`、`~/.zcode/v2/logs/<日期>.log`：各家记的「还剩多少／一共多少」，和写下时间
@@ -110,7 +110,7 @@ brew uninstall agent-ping && brew untap DreamOfXM/agent-ping
 
 Linux 上 Agent Ping 自己的路径在 `$XDG_CONFIG_HOME` 和 `$XDG_DATA_HOME` 下，没设就用 `~/.config` 和 `~/.local/share`。
 
-它**不读**浏览器 cookie、shell 历史、账号登录态，也不读上面没列的内容。挨着「凭据」二字的只有 Antigravity 和 ZCode 这两条例外：Antigravity 写在 `hub_*` 里的本地令牌只拿来给它自己的 `127.0.0.1` 端口做请求头，不写进任何文件；ZCode 那把 api-key 只用来给它自己的额度接口做鉴权，取密钥时会读登录钥匙串里「ZCode Credential Encryption」这一条（`security find-generic-password -s … -w`），不碰其他条目——macOS 第一次放行前会照例弹一次钥匙串授权，拒了就当读不到，两窗空着。Gemini 那条只用辅助功能读用量页上的文字、WorkBuddy 那条只读它账号菜单上的「套餐」「积分余额」两格文字，都不碰登录态和凭据。
+它**不读**浏览器 cookie、shell 历史、账号登录态，也不读上面没列的内容。挨着「凭据」二字的只有 Antigravity 和 ZCode 这两条例外：Antigravity 写在 `hub_*` 里的本地令牌只拿来给它自己的 `127.0.0.1` 端口做请求头，不写进任何文件；ZCode 那把 api-key 只用来给它自己的额度接口做鉴权，取密钥时会读登录钥匙串里「ZCode Credential Encryption」这一条（`security find-generic-password -s … -w`），不碰其他条目——macOS 第一次放行前会照例弹一次钥匙串授权，拒了就当读不到，两窗空着。Gemini 那条只用辅助功能读用量页上的文字、WorkBuddy 那条只读它账号菜单上的「套餐」「积分余额」两格文字，都不碰登录态和凭据；Gemini 的会话行只从它本地库里取明文的 id 与时间，加密列不读也不解。
 
 它会写的只有：状态目录里的几个记录文件（提醒去重、设置、未读标记）和 WorkBuddy 积分缓存 `wb-points.txt`（只在读不到菜单时垫底）；装 hook 时的 `hook.sh` 和两份 CLI 配置（改前先逐字节备份）；开着「登录时启动」时的登录项；Linux 通知失败时的一个临时日志。
 
@@ -128,6 +128,7 @@ Linux 上 Agent Ping 自己的路径在 `$XDG_CONFIG_HOME` 和 `$XDG_DATA_HOME` 
 - **Linux 点横幅不跳会话。** 只能唤起 App，或打开会话的工作目录。
 - **只有十一个来源，不是「所有 agent」。** Qoder CLI、Claude Code、Codex、ZCode、WorkBuddy、OpenCode、Pi、千问办公、DeepSeek Harness，加上 Gemini 桌面 App 与 Antigravity。ZCode / WorkBuddy / OpenCode 要带 SQLite3 的构建，DeepSeek Harness 要带 zstd 的构建，后两个只在 macOS 上采。
 - **Gemini 桌面 App 的数值要经辅助功能读设置页。** 5 小时窗、周窗与剩余 AI 点数取自它自己的「设置 → 用量限额」页；系统设置里没给 Agent Ping「辅助功能」授权时读不到，数字写未知（日志里的「哪几个模式触了上限」照常显示）。App 在前台时面板不抢它的窗口，等你切走再读；约每 5 分钟刷新一次。那个页面自己会滞后，写着「更新于 N 分钟前」时按旧快照标注；AI 点数只有剩余数、没有总点数就不画分母。
+- **Gemini 桌面 App 的会话行写的是 id 尾号，不是会话标题。** 标题和正文存在它本地库的加密列 `ZENCRYPTEDPROTOBYTES` 里，密钥在 Gemini 自己的私有钥匙串组。面板不解密、不弹钥匙串授权，所以行上给的是 `Gemini 2d7dc033` 这样的会话 id 尾号（`ZCHATUUID` 去掉 `c_` 后的前 8 位）：同一台机器上几条会话靠它对上号，但看不出各自在聊什么。
 - **Gemini 桌面 App 不显示已用 tokens。** 它本机不写逐会话的 token 用量，面板不拿额度读数反推，那一格保持未知；Antigravity 与 WorkBuddy 的已用 tokens 来自各自本机的读数。
 - **WorkBuddy 的积分余额要经辅助功能读账号菜单。** 面板至多每 5 分钟（你空闲且它不在前台时）短暂按开一次它自己的账号菜单，读「套餐」「积分余额」后立刻合上并还回焦点；没给「辅助功能」授权或菜单被别的弹窗占着时读不到，余额沿用上次缓存的读数。
 - **没有真背景模糊；深底菜单栏上托盘图标不太显眼。** 玻璃质感是手画的，改图标意味着重画已定稿的标识。
