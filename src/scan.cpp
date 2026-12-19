@@ -1950,25 +1950,30 @@ AgentSnap scan_workbuddy(const std::string& name, const std::string& db_path,
     }
 #ifdef __APPLE__
     // 账户积分：WorkBuddy 的「积分余额」「套餐」只在头像（账号）弹出菜单里现拉现显，
-    // 平时 AX 读不到。策略（v0.1.26 实测 5.13.2）：菜单开着就纯被动读（不动用户的
-    // 菜单）；关着时最多每 300 秒主动来一次——系统空闲 ≥2 秒且 WorkBuddy 不在前台时，
-    // ap_ax_workbuddy_points 自己按开菜单、读、再按回去并还前台。抓到的读数落在
-    // wb-points.txt；读不到时用最后一次的值，卡面按「上次读取 时刻」呈现——不编数。
+    // 平时 AX 读不到。策略（v0.1.27 实测 5.13.2）：菜单开着就纯被动读（不动用户的
+    // 菜单）；主动按开每 300 秒一次，且要系统空闲 ≥2 秒、WorkBuddy 不在前台——条件不
+    // 满足时 ap_ax_workbuddy_points 根本不按菜单，那种空挡不能算「按过」：只有真按开了才
+    // 起表，否则一忙起来 300 秒预算全烧在没发生的尝试上（今天实测连着一小时多没刷新过）。
+    // 遍历它的 AX 树另按 20 秒限频：扫描是 3 秒一轮，每轮全量走一遍纯白烧。抓到的读数落在
+    // wb-points.txt；读不到时用最后一次的值，额度卡写着「上次读取」——不编数。
     {
         static std::mutex wb_mutex;
-        static double wb_last_open_try = 0;
+        static double wb_last_press = 0;   // 真的按开过菜单
+        static double wb_last_walk = 0;    // 真的走过它的 AX 树
         char buf[8192] = {0};
         const double tnow = (double)std::time(nullptr);
         double pts = -1;
         std::string plan;
         bool allow_open = false;
+        bool do_walk = false;
         {
             std::lock_guard<std::mutex> lock(wb_mutex);
-            allow_open = tnow - wb_last_open_try >= 300.0;
-            if (allow_open) wb_last_open_try = tnow;   // 主动试过就记时（无论成败）
+            allow_open = tnow - wb_last_press >= 300.0;
+            do_walk = allow_open || tnow - wb_last_walk >= 20.0;
+            if (do_walk) wb_last_walk = tnow;
         }
         bool opened = false;
-        if (ap_ax_workbuddy_points(allow_open, &opened, buf, (int)sizeof buf, 512)) {
+        if (do_walk && ap_ax_workbuddy_points(allow_open, &opened, buf, (int)sizeof buf, 512)) {
             std::vector<std::string> segs;
             const char* q = buf;
             while (*q) {
@@ -2007,6 +2012,11 @@ AgentSnap scan_workbuddy(const std::string& name, const std::string& db_path,
                 if (v >= 0) pts = v;
                 break;
             }
+        }
+        if (opened) {
+            // 只有真按开过菜单才起 300 秒表；被守卫挡回去的下一轮（≥20 秒）接着试。
+            std::lock_guard<std::mutex> lock(wb_mutex);
+            wb_last_press = tnow;
         }
         // 上次读数的落点：与 daily.txt 同一目录（AGENTPING_STATE_DIR 口径一致）
         std::string state_dir = home() + "/Library/Application Support/AgentPing";
