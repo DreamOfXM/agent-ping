@@ -3498,6 +3498,29 @@ static Landing JumpTo(const Hit& h) {
         fflush(stderr);
         return out;
     }
+    // Gemini 桌面端：深链直达那条会话。格式是逐条对照试出来的（2026-12-19）——只有
+    // googlegemini://conversation/<库里原样带 c_ 的 uuid> 会走到 ChatMessageLoader
+    // openChat 且零报错；去掉 c_ 前缀只触发 navigate、不动会话；同格式编一个不存在的
+    // id 会报 invalid。所以这里必须用 ZCHATUUID 本身，不能自己拼或截短。
+    if (h.agent_id == "gemini" && row_client_is_app &&
+        h.native_id.size() == 18 && h.native_id.compare(0, 2, "c_") == 0 &&
+        h.native_id.find_first_not_of("0123456789abcdef", 2) == std::string::npos) {
+        char glad[256] = {0};
+        if (!g_shot_to) {
+            char u[256];
+            snprintf(u, sizeof u, "googlegemini://conversation/%s", h.native_id.c_str());
+            if (ap_open_url(u, glad, (int)sizeof glad) == 0) {
+                out.level = L_APP;
+                out.why = "Gemini 深链已发";
+                ShowPanel();
+                fprintf(stderr, "[落点] gemini/%s → 深链 googlegemini://conversation/%s\n",
+                        h.native_id.c_str(), h.native_id.c_str());
+                fflush(stderr);
+                return out;
+            }
+        }
+        // 发不出去不在这儿报失败：落到下面的通用阶梯，至少把 App 唤到前台。
+    }
     if (h.agent_id == "claude" || h.agent_id == "pi" ||
         h.agent_id == "codex" || h.agent_id == "opencode") {
         char lad[512] = {0};
