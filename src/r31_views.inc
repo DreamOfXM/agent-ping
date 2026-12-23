@@ -1557,6 +1557,20 @@ static float R31QuotaPill(ImDrawList* dl, float rightX, float cy, const UIRow& r
 }
 
 // ── 在跑卡 ──────────────────────────────────────────────────────────────────
+// 与 R31RunCard 同一份高度合成（面板自然高度预算也要用，单独抽出来免得两处公式漂移）。
+static float R31RunCardH(float cardW, const UIRow& r, int maxTurns, int loc) {
+    const float textW = cardW - 13.0f - 46.0f;   // inR - bodyL = (x+cardW-13)-(x+46)
+    int explainLines = 0;
+    if (g_r31_explain)
+        explainLines = std::fmax(1, (int)R31Wrap(T("r_turn_explain", loc), textW, loc, T_S11, 3).size());
+    const bool beyond = (maxTurns > 0 && r.turns > maxTurns);
+    float h = 10.0f + 24.0f + 36.0f + (maxTurns > 0 ? 4.0f : 0.0f) + 7.0f + 15.0f;
+    if (!r.children.empty()) h += 4.0f + 15.0f;
+    if (g_r31_explain) h += 8.0f + (float)explainLines * 17.6f;
+    if (beyond) h += 8.0f + 17.6f;
+    return h + 11.0f;
+}
+
 static float R31RunCard(ImDrawList* dl, float x, float y, float w, const UIRow& r, int idx,
                         int maxTurns, int loc, double tn) {
     const float inL = x + 13.0f;      // 29
@@ -1565,17 +1579,9 @@ static float R31RunCard(ImDrawList* dl, float x, float y, float w, const UIRow& 
     const int kind = R31KindOf(r);
     const ImU32 kc = R31KindColor(kind);
     const bool running = (kind == 2);
-    // 高度先合成再画底，两遍走同一组偏移（演示值 130 = 10+24+36+4+7+15+8+15+11）
-    int explainLines = 0;
-    if (g_r31_explain)
-        explainLines = std::fmax(1, (int)R31Wrap(T("r_turn_explain", loc), inR - bodyL, loc, T_S11, 3).size());
     const bool hasUsage = r.has_tokens || r.has_credits;
     const bool beyond = (maxTurns > 0 && r.turns > maxTurns);
-    float h = 10.0f + 24.0f + 36.0f + (maxTurns > 0 ? 4.0f : 0.0f) + 7.0f + 15.0f;
-    if (!r.children.empty()) h += 4.0f + 15.0f;      // 「⌄ N 条子对话」芯片那一行
-    if (g_r31_explain) h += 8.0f + (float)explainLines * 17.6f;
-    if (beyond) h += 8.0f + 17.6f;
-    h += 11.0f;
+    const float h = R31RunCardH(w, r, maxTurns, loc);
     R31Glass(dl, x, y, w, h, 14.0f);
     dl->AddRect(ImVec2(x + 0.5f, y + 0.5f), ImVec2(x + w - 0.5f, y + h - 0.5f),
                 IM_COL32(141, 227, 191, 56), 14.0f, 0, 1.0f);
@@ -1785,42 +1791,33 @@ static long R31SeenSeq(const std::string& key) {
     return v;
 }
 
-// ── 总览正文：固定段（搜索框 → 运行卡 → 额度预览 → 「等你」标题）────────────
-/// 返回可滚动队列区的顶 y。
-static float R31OverviewFixed(ImDrawList* dl, float x, float y, float w, int loc, double tn) {
-    const std::vector<const UIRow*> all = R31Rows(g_r31_src, g_r31_query);
-    std::vector<const UIRow*> runs;
-    for (const auto* r : all) {
-        const int g = GroupOf(r->state);
-        if (g == G_RUN || g == G_QUEUE) runs.push_back(r);
-    }
-    const std::vector<const UIRow*> waits = R31Waits();
-    std::stable_sort(runs.begin(), runs.end(), [](const UIRow* a, const UIRow* b) {
-        return R31SeenSeq(a->key) > R31SeenSeq(b->key);   // 新在上、老不动
-    });
+// ── 总览正文：固定搜索框 + 统一滚动的会话流（运行卡 + 待处理）──────────────
+static float R31Queue(ImDrawList* dl, float x, float yTop, float w, int loc);
+// 会话页顶部固定段：只放搜索框（展开时钉在列表上方，收字时不随滚动跑）。
+// 运行卡和待处理队列一律进 R31SessionFlow 走同一个滚动容器——以前运行卡画在固定段，
+// 5~7 个在跑会话就会把滚动区（上限 850 锁高）挤成几像素甚至负高度，滚轮整屏失效。
+static float R31OverviewFixed(ImDrawList* dl, float x, float y, float w, int loc) {
     float cy = y + 162.0f;
-    // 搜索框（仅展开时）
     if (g_r31_search) {
         const float sx = x + 16.0f, sw = w - 32.0f, sh = 36.0f;
+        const double tn = ImGui::GetTime();
         R31Glass(dl, sx, cy, sw, sh, 10.0f);
         I31(dl, I31_SEARCH, sx + 10.0f, cy + 10.0f, 16.0f, k31Muted);
         const bool focused = (g_r31_focus == 1);
         if (focused) {
-            // 登记矩形/占位句给原生输入框（HandleInput 每帧拿去 show/跟帧）。
             g_r31_field_rect[0] = sx; g_r31_field_rect[1] = cy;
             g_r31_field_rect[2] = sw; g_r31_field_rect[3] = sh;
             g_r31_field_rect_ok = true;
             g_r31_field_tag = 1;
             g_r31_field_ph = T("r_search_ph", loc);
         }
-        const bool native = focused && ap_field_active();   // 文字与光标归 NSTextField 画
+        const bool native = focused && ap_field_active();
         const float tw = sx + sw - 10.0f - (g_r31_query.empty() ? 0.0f : 26.0f) - (sx + 31.0f);
         if (native) {
-            // 只画玻璃底、放大镜与 ✕；文字/光标是原生字段在画，别叠一份。
+            // 文字与光标归原生 NSTextField 画。
         } else if (g_r31_query.empty()) {
             DrawTextRun(dl, sx + 31.0f, TextMid(cy + 18.0f, T_S12, loc), T("r_search_ph", loc), loc,
                         k31Faint, T_S12);
-            // 空串也要画光标：不画的话点进来和没点一样，看不出这颗框已经在收字。
             if (focused && std::fmod(tn, 1.06) < 0.53)
                 dl->AddRectFilled(ImVec2(sx + 31.0f, cy + 8.0f), ImVec2(sx + 32.0f, cy + 28.0f),
                                   k31Fg);
@@ -1832,7 +1829,6 @@ static float R31OverviewFixed(ImDrawList* dl, float x, float y, float w, int loc
                 dl->AddRectFilled(ImVec2(sx + 31.0f + drawn + 1.0f, cy + 8.0f),
                                   ImVec2(sx + 31.0f + drawn + 2.0f, cy + 28.0f), k31Fg);
         }
-        // 整条框先登记、✕ 后登记：命中是倒序扫的，晚登记的先问着——否则整条框会把 ✕ 盖死。
         AddHit(g_hits, sx, cy, sx + sw, cy + sh, HIT_SEARCHFIELD, 1301, 1, loc, T("r_search", loc), 0);
         if (!g_r31_query.empty()) {
             const float bx = sx + sw - 26.0f;
@@ -1842,27 +1838,62 @@ static float R31OverviewFixed(ImDrawList* dl, float x, float y, float w, int loc
         }
         cy += sh + 12.0f;
     }
-    if (all.empty()) {
-        // 有搜索词却一条都不剩，不能说「目前没有会话」——那是「从没用过工具」的文案，
-        // 会让人以为数据丢了。给「没有匹配」＋一键回到全部（2026-10-29 实测：搜「赚钱」后这么写的）。
-        if (!g_r31_query.empty())
-            return R31Empty(dl, x + 16.0f, cy, w - 32.0f, 420.0f, T("r_search_none", loc),
-                            T("r_search_none_hint", loc), T("r_show_all", loc), HIT_SHOWALL31,
-                            loc);
-        R31Empty(dl, x + 16.0f, cy, w - 32.0f, 420.0f, T("r_no_sessions", loc),
-                 T("r_no_sessions_hint", loc), nullptr, 0, loc);
-        return cy + 420.0f;
+    return cy;
+}
+
+static void R31RunListData(std::vector<const UIRow*>& runs, int& maxTurns) {
+    const std::vector<const UIRow*> all = R31Rows(g_r31_src, g_r31_query);
+    for (const auto* r : all) {
+        const int g = GroupOf(r->state);
+        if (g == G_RUN || g == G_QUEUE) runs.push_back(r);
     }
-    // 运行卡（今日最长对照取全部完成行的最大轮次，与稿子 d.done 同口径）
-    // 今天一条都没完成过时，完成行的最大值＝0，整排进度条连同「今日最长」一起消失，
-    // 卡片中间就剩一条空带（11-02 实拍：两个在跑卡都这样）。这时退回「在场最长的那条」
-    // 当刻度——条子照样能读，「今日最长」也照样是真话，只是最长的那条自己顶格。
-    int maxTurns = 0, liveMax = 0;
+    std::stable_sort(runs.begin(), runs.end(), [](const UIRow* a, const UIRow* b) {
+        return R31SeenSeq(a->key) > R31SeenSeq(b->key);
+    });
+    int liveMax = 0;
+    maxTurns = 0;
     for (const auto& row : g_pd.rows) {
         if (row.turns > liveMax) liveMax = row.turns;
         if (GroupOf(row.state) == G_DONE && row.turns > maxTurns) maxTurns = row.turns;
     }
     if (maxTurns <= 0) maxTurns = liveMax;
+}
+
+static float R31WaitHeader(ImDrawList* dl, float x, float y, float w, int loc,
+                           const std::vector<const UIRow*>& waits) {
+    const float hy = y;
+    float hx = R31Mid(dl, x + 21.0f, hy + 8.5f, T("r_needs_you", loc), loc, k31Sec, T_S12B);
+    if (!waits.empty()) {
+        int n = 0;
+        for (const auto* r : waits) if (!R31Suspect(*r)) n++;
+        char cb[24];
+        snprintf(cb, sizeof cb, "%d", n);
+        const float cw2 = TextWidth(cb, loc, T_S11);
+        const float bw = std::fmax(18.0f, cw2 + 10.0f);
+        dl->AddRectFilled(ImVec2(hx + 5.0f, hy + 1.0f), ImVec2(hx + 5.0f + bw, hy + 17.0f),
+                          k31Badge, 4.0f);
+        DrawTextRun(dl, hx + 5.0f + (bw - cw2) * 0.5f, TextMid(hy + 9.0f, T_S11, loc), cb, loc,
+                    k31Muted, T_S11);
+    }
+    DrawTextRight(dl, x + w - 21.0f, TextMid(hy + 8.5f, T_S10, loc), T("r_longest_first", loc),
+                  loc, k31Muted, T_S10);
+    return hy + 26.0f;
+}
+
+// 会话页滚动内容流（从 yTop 起画，调用方负责 PushClipRect(bodyTop..qBot)）：返回底沿 y。
+static float R31SessionFlow(ImDrawList* dl, float x, float yTop, float w, int loc, double tn) {
+    const std::vector<const UIRow*> all = R31Rows(g_r31_src, g_r31_query);
+    if (all.empty()) {
+        if (!g_r31_query.empty())
+            return R31Empty(dl, x + 16.0f, yTop, w - 32.0f, 420.0f, T("r_search_none", loc),
+                            T("r_search_none_hint", loc), T("r_show_all", loc), HIT_SHOWALL31, loc);
+        return R31Empty(dl, x + 16.0f, yTop, w - 32.0f, 420.0f, T("r_no_sessions", loc),
+                        T("r_no_sessions_hint", loc), nullptr, 0, loc);
+    }
+    std::vector<const UIRow*> runs;
+    int maxTurns = 0;
+    R31RunListData(runs, maxTurns);
+    float cy = yTop;
     for (size_t i = 0; i < runs.size(); i++) {
         const UIRow& row = *runs[i];
         cy = R31RunCard(dl, x + 16.0f, cy, w - 32.0f, row, (int)i, maxTurns, loc, tn);
@@ -1870,45 +1901,36 @@ static float R31OverviewFixed(ImDrawList* dl, float x, float y, float w, int loc
             cy = R31SubList(dl, x + 46.0f, cy + 2.0f, w - 62.0f, row, 1840 + (int)i, loc);
         cy += 10.0f;
     }
-    // 额度不再在会话页单独列一块：每张卡的身份行右侧自带胶囊，
-    // 完整清单在「用量与额度」页（会话处理完消失后仍查得到）。
-    // 「等你」标题：满宽 pad 0 21 9，高 26
-    {
-        const float hy = cy;
-        float hx = R31Mid(dl, x + 21.0f, hy + 8.5f, T("r_needs_you", loc), loc, k31Sec, T_S12B);
-        if (!waits.empty()) {
-            // 数字里不含「疑似」那条：这一格是「有几件事现在要你动手」，反证出来的不算一件。
-            int n = 0;
-            for (const auto* r : waits) if (!R31Suspect(*r)) n++;
-            char cb[24];
-            snprintf(cb, sizeof cb, "%d", n);
-            const float cw2 = TextWidth(cb, loc, T_S11);
-            const float bw = std::fmax(18.0f, cw2 + 10.0f);
-            dl->AddRectFilled(ImVec2(hx + 5.0f, hy + 1.0f), ImVec2(hx + 5.0f + bw, hy + 17.0f),
-                              k31Badge, 4.0f);
-            DrawTextRun(dl, hx + 5.0f + (bw - cw2) * 0.5f, TextMid(hy + 9.0f, T_S11, loc), cb, loc,
-                        k31Muted, T_S11);
-        }
-        DrawTextRight(dl, x + w - 21.0f, TextMid(hy + 8.5f, T_S10, loc), T("r_longest_first", loc),
-                      loc, k31Muted, T_S10);
-        cy = hy + 26.0f;
-    }
-    return cy;
-}
-/// 队列的自然内容高（与 R31Queue 同公式）：面板收放要先量后画。
-static float R31QueueH(int loc) {
-    (void)loc;
-    const auto all = R31Rows(g_r31_src, g_r31_query);
-    if (all.empty()) return 2.0f;
     const std::vector<const UIRow*> waits = R31Waits();
-    if (waits.empty()) return 180.0f;
+    cy = R31WaitHeader(dl, x, cy, w, loc, waits);
+    return R31Queue(dl, x, cy, w, loc);
+}
+
+// 与 R31SessionFlow 逐行对应的自然内容高（纯函数，不读窗口当前高度，多语并排拍图也互不串）。
+static float R31SessionFlowH(float w, int loc) {
+    const std::vector<const UIRow*> all = R31Rows(g_r31_src, g_r31_query);
+    if (all.empty()) return 420.0f;
+    std::vector<const UIRow*> runs;
+    int maxTurns = 0;
+    R31RunListData(runs, maxTurns);
+    float h = 0.0f;
+    for (size_t i = 0; i < runs.size(); i++) {
+        const UIRow& r = *runs[i];
+        h += R31RunCardH(w - 32.0f, r, maxTurns, loc);
+        if (!r.children.empty() && g_r31_subopen.count(r.key))
+            h += 2.0f + 6.0f + (float)r.children.size() * 24.0f + 6.0f;
+        h += 10.0f;
+    }
+    h += 26.0f;   // 「待处理」标题
+    const std::vector<const UIRow*> waits = R31Waits();
+    if (waits.empty()) return h + 1.0f + 180.0f;   // R31Queue cy0=yTop+1，R31Empty 高 180
     const size_t cap = (waits.size() > 8 && !g_r31_queue_all) ? 8 : waits.size();
-    float h = 1.0f;
+    h += 1.0f;
     for (size_t i = 0; i < cap; i++) {
         h += 106.0f;
         const UIRow& r = *waits[i];
         if (!r.children.empty() && g_r31_subopen.count(r.key))
-            h += 6.0f + (float)r.children.size() * 24.0f;
+            h += 2.0f + 6.0f + (float)r.children.size() * 24.0f + 6.0f;
         h += (i + 1 < cap) ? 7.0f : 0.0f;
     }
     if (cap < waits.size()) h += 6.0f + 30.0f;
@@ -4025,29 +4047,24 @@ static float R31Draw(ImDrawList* dl, float x, float y, float w, float h, int loc
         R31Tabs(dl, x, y + 117.0f, w, loc);
     }
     if (view == 0) {
-        const float queueTop = R31OverviewFixed(dl, x, y, w, loc, tn);
-        // 面板收放：高度跟着队列的自然高走，夹在「空态那一屏」与画布 850 之间。
-        // 下限是空态高度：行少时不许比空态还矮（2026-10-31 实测 2 条待处理 528 vs 空态 645）。
-        // 上限不能取「当前窗口高」——窗口跟着它收放，那样只剩收、从高屏缩下来长不回去。
-        // 高度不掺当前窗口，也就没有「每帧收 4pt」那道棘轮。
-        const float queueH = R31QueueH(loc);
-        const float natural = queueTop + queueH + 4.0f + 57.0f - y;   // 队列下垫 4 + 页脚 57
+        const float bodyTop = R31OverviewFixed(dl, x, y, w, loc);
+        // 面板高度只跟内容自然高走（夹在空态下限与画布 850 之间），不读当前窗口高。
+        const float natural = bodyTop + R31SessionFlowH(w, loc) + 4.0f + 57.0f - y;
         const float floorH = std::fmin(kSessMinH, kCanvasH);
         const float target = std::fmin(std::fmax(natural, floorH), kCanvasH);
-        // 页脚永远贴面板底沿：被下限抬起时，多出来的空档留在队列下方，不是在页脚下。
         const float qBot = y + target - 57.0f;
-        g_bodyTop[view] = ImVec2(x + 16.0f, queueTop);
+        g_bodyTop[view] = ImVec2(x + 16.0f, bodyTop);
         g_bodyBot[view] = ImVec2(x + w - 16.0f, qBot);
         g_bodyValid[view] = true;
         if (g_scroll[view] > g_scrollMax[view]) g_scroll[view] = g_scrollMax[view];
         const size_t hits0 = g_hits.size();
-        dl->PushClipRect(ImVec2(x + 16.0f, queueTop), ImVec2(x + w - 16.0f, qBot), true);
-        const float startY = queueTop - g_scroll[view];
-        const float endY = R31Queue(dl, x, startY, w, loc);
+        dl->PushClipRect(ImVec2(x + 16.0f, bodyTop), ImVec2(x + w - 16.0f, qBot), true);
+        const float startY = bodyTop - g_scroll[view];
+        const float endY = R31SessionFlow(dl, x, startY, w, loc, tn);
         dl->PopClipRect();
         g_contentH[view] = endY - startY;
-        g_scrollMax[view] = std::fmax(0.0f, g_contentH[view] - (qBot - 4.0f - queueTop));
-        RCullHits(hits0, x + 16.0f, queueTop, x + w - 16.0f, qBot);
+        g_scrollMax[view] = std::fmax(0.0f, g_contentH[view] - (qBot - 4.0f - bodyTop));
+        RCullHits(hits0, x + 16.0f, bodyTop, x + w - 16.0f, qBot);
         R31FootRoot(dl, x, qBot, w, loc);
         panelOut = target;
     } else if (view == 6) {
